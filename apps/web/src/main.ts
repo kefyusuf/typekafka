@@ -84,12 +84,14 @@ async function main(): Promise<void> {
   const { close } = await server.start(config.webPort);
   logger.info({ port: config.webPort }, 'web UI listening');
 
+  // LIFO registration: HTTP close (incl. relay/consumer drain inside
+  // server.close) -> broker disconnect -> DB close -> tracing last.
   registerGracefulShutdown(
     [
+      { name: 'tracing', shutdown: () => tracing.shutdown() },
       { name: 'outbox-db', shutdown: () => db.close() },
       { name: 'broker', shutdown: () => broker.disconnect() },
       { name: 'web-server', shutdown: () => close() },
-      { name: 'tracing', shutdown: () => tracing.shutdown() },
     ],
     { logger },
   );

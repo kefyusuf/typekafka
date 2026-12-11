@@ -154,38 +154,62 @@ export function createWebServer(options: WebServerOptions): WebServer {
   let consumer: Disposer | null = null;
   let relayDisposer: Disposer | null = null;
 
+  const rollbackStart = async (): Promise<void> => {
+    if (relayDisposer) await relayDisposer().catch(() => {});
+    relayDisposer = null;
+    if (consumer) await consumer().catch(() => {});
+    consumer = null;
+    hub.close();
+    if (server.listening) {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  };
+
   return {
     app,
     async start(port) {
-      consumer = await broker.consume(
-        [TELEMETRY_TOPIC],
-        async (message) => {
-          const parsed = TelemetryEventSchema.safeParse(message.value);
-          if (parsed.success) hub.broadcast(parsed.data);
-        },
-        { groupId, fromBeginning: false, manualCommit: false },
-      );
+      try {
+        consumer = await broker.consume(
+          [TELEMETRY_TOPIC],
+          async (message) => {
+            const parsed = TelemetryEventSchema.safeParse(message.value);
+            if (parsed.success) hub.broadcast(parsed.data);
+          },
+          { groupId, fromBeginning: false, manualCommit: false },
+        );
 
-      relayDisposer = await relay.start();
+        relayDisposer = await relay.start();
 
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error) => reject(err);
-        server.once('error', onError);
-        server.listen(port, () => {
-          server.removeListener('error', onError);
-          resolve();
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => reject(err);
+          server.once('error', onError);
+          server.listen(port, () => {
+            server.removeListener('error', onError);
+            resolve();
+          });
         });
-      });
+      } catch (error) {
+        // Roll back partial startup (consumer/relay already running) so a
+        // failed listen cannot leak half-started resources.
+        await rollbackStart();
+        throw error;
+      }
       const address = server.address();
       const actual = typeof address === 'object' && address ? address.port : port;
 
       return {
         port: actual,
         async close() {
-          if (relayDisposer) await relayDisposer().catch(() => {});
-          if (consumer) await consumer();
+          // 1. Stop HTTP first: end SSE streams, drop idle keep-alive
+          //    sockets, and stop accepting new connections.
           hub.close();
-          await new Promise<void>((r) => server.close(() => r()));
+          server.closeIdleConnections?.();
+          const closed = new Promise<void>((r) => server.close(() => r()));
+          server.closeAllConnections?.();
+          // 2. Then drain the relay and telemetry consumer.
+          if (relayDisposer) await relayDisposer().catch(() => {});
+          if (consumer) await consumer().catch(() => {});
+          await closed;
         },
       };
     },

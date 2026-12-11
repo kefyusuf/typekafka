@@ -1,5 +1,7 @@
 import { parseArgs } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createBroker } from '@typekafka/broker';
+import { parseProducerCount, parseProducerDelayMs } from './args.js';
 import {
   CUSTOMER_TOPIC,
   TOPIC_ORDER_CREATED,
@@ -51,16 +53,32 @@ async function main(): Promise<void> {
     },
   });
 
-  const count = Math.max(1, Number.parseInt(values.count ?? '10', 10));
-  const delayMs = Math.max(0, Number.parseInt(values.delay ?? '500', 10));
+  const count = parseProducerCount(values.count);
+  const delayMs = parseProducerDelayMs(values.delay);
 
   const broker = createBroker(buildBrokerConfig(config, { logger }));
 
+  // LIFO registration: produce-loop abort runs FIRST on signal (execution
+  // order: abort loop -> broker disconnect -> metrics server -> tracing).
+  const abortController = new AbortController();
   registerGracefulShutdown(
     [
+      { name: 'tracing', shutdown: () => tracing.shutdown() },
+      {
+        name: 'metrics-server',
+        shutdown: async () => {
+          await metricsServer?.close();
+        },
+      },
       {
         name: 'broker',
         shutdown: () => broker.disconnect(),
+      },
+      {
+        name: 'produce-loop',
+        shutdown: () => {
+          abortController.abort();
+        },
       },
     ],
     { logger },
@@ -80,6 +98,10 @@ async function main(): Promise<void> {
   const customers = new Map<string, CustomerState>();
 
   for (let i = 1; i <= count; i++) {
+    if (abortController.signal.aborted) {
+      logger.info({ produced: i - 1 }, 'produce loop aborted by shutdown signal');
+      break;
+    }
     const order = createSampleOrder(i);
     const key = order.orderId;
 
@@ -100,7 +122,14 @@ async function main(): Promise<void> {
     metrics.messagesProduced.labels({ topic: CUSTOMER_TOPIC }).inc();
     logProduced(logger, 'customers', customerEvent.eventId, customerResult.partition, customerResult.offset);
 
-    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    if (delayMs > 0) {
+      try {
+        await sleep(delayMs, undefined, { signal: abortController.signal });
+      } catch {
+        logger.info({ produced: i }, 'produce loop aborted during delay');
+        break;
+      }
+    }
   }
 
   logger.info('producer finished, disconnecting');

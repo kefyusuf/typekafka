@@ -47,15 +47,6 @@ async function main(): Promise<void> {
   });
   const metrics = createMetrics();
   const idempotency = createIdempotencyFilter();
-  let metricsServer: Awaited<ReturnType<typeof startMetricsServer>> | undefined;
-  if (config.metricsPort) {
-    metricsServer = await startMetricsServer(
-      Number(config.metricsPort),
-      metrics.registry,
-      config.httpBasicAuth,
-    );
-    logger.info({ port: metricsServer.port }, 'prometheus metrics server started');
-  }
 
   const broker = createBroker(
     buildBrokerConfig(config, {
@@ -64,6 +55,20 @@ async function main(): Promise<void> {
       logger,
     }),
   );
+
+  // Metrics + probe server (also serves /healthz and /readyz so
+  // orchestrators can poll this worker: ready only once the broker
+  // connection is up).
+  let metricsServer: Awaited<ReturnType<typeof startMetricsServer>> | undefined;
+  if (config.metricsPort) {
+    metricsServer = await startMetricsServer(
+      Number(config.metricsPort),
+      metrics.registry,
+      config.httpBasicAuth,
+      { isReady: () => broker.isConnected },
+    );
+    logger.info({ port: metricsServer.port }, 'prometheus metrics server started');
+  }
 
   const dlq = new DlqManager(broker);
   // Retry topic is a real-Kafka feature: with the in-memory driver the source
@@ -226,8 +231,18 @@ async function main(): Promise<void> {
     await produceDemoWorkload(publisher, logger);
   }
 
+  // LIFO registration (see registerGracefulShutdown): execution order is
+  // consumer-disposers -> broker -> metrics-server -> tracing (LAST, so
+  // final spans flush after everything else has drained).
   registerGracefulShutdown(
     [
+      { name: 'tracing', shutdown: () => tracing.shutdown() },
+      {
+        name: 'metrics-server',
+        shutdown: async () => {
+          await metricsServer?.close();
+        },
+      },
       {
         name: 'broker',
         shutdown: () => broker.disconnect(),
@@ -236,16 +251,6 @@ async function main(): Promise<void> {
         name: 'consumer-disposers',
         shutdown: async () => {
           for (const dispose of disposers) await dispose();
-        },
-      },
-      {
-        name: 'tracing',
-        shutdown: () => tracing.shutdown(),
-      },
-      {
-        name: 'metrics-server',
-        shutdown: async () => {
-          await metricsServer?.close();
         },
       },
     ],
