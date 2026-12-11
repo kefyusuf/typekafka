@@ -30,13 +30,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@typekafka/broker": "*",
-    "@typekafka/domain": "*",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
-    "@opentelemetry/resources": "^3.1.2",
+    "@opentelemetry/resources": "^3.1.1",
     "@opentelemetry/sdk-node": "^0.302.0",
     "@opentelemetry/semantic-conventions": "^1.45.0",
+    "@typekafka/broker": "*",
+    "@typekafka/domain": "*",
     "pino": "^10.4.0",
     "prom-client": "^15.1.3",
     "zod": "^4.6.7"
