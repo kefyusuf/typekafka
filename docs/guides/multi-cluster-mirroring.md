@@ -30,7 +30,7 @@ Mirroring is **cluster-level tooling** — it sits entirely in `docker-compose.y
 
 ## Config walkthrough
 
-The whole flow lives in `compose/mirror/mm2.properties`, mounted read-only into the container at `/tmp/config/mm2.properties` (the image's default command is `connect-mirror-maker /tmp/config/mm2.properties`):
+The whole flow lives in `compose/mirror/mm2.properties`, mounted read-only into the container at `/tmp/config/mm2.properties` (the service runs MM2 standalone via the `apache/kafka` image's `/opt/kafka/bin/connect-mirror-maker.sh`; the old `confluentinc/cp-kafka-mirror-maker` image no longer exists on Docker Hub, and `kafka-mirror-maker.sh` in the same image is the deprecated MM1 tool). The unprefixed `*.storage.*` properties pin MM2's Connect-internal topics to RF 1 / 1 partition — with Connect defaults (RF 3) single-node clusters reject topic creation and MM2 never starts:
 
 | Lines | What they do |
 |---|---|

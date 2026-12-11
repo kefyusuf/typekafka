@@ -58,13 +58,14 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
-      KAFKA_CLUSTERS_0_SCHEMAREGISTRY_URL: ${KAFKA_UI_SCHEMAREGISTRY_URL:-http://localhost:8081}
+      # In-container service name (NOT localhost — unreachable inside kafka-ui).
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY_URL: ${KAFKA_UI_SCHEMAREGISTRY_URL:-http://schema-registry:8081}
       # Mirror cluster shows up in the UI even without the mirror profile
       # (listed as down until `--profile mirror` is up), matching cluster 0
       # referencing a schema registry that may not be running.
       KAFKA_CLUSTERS_1_NAME: mirror
       KAFKA_CLUSTERS_1_BOOTSTRAPSERVERS: kafka-b:9092
-      KAFKA_CLUSTERS_1_SCHEMAREGISTRY_URL: ${KAFKA_UI_SCHEMAREGISTRY_URL:-http://localhost:8081}
+      KAFKA_CLUSTERS_1_SCHEMAREGISTRY_URL: ${KAFKA_UI_SCHEMAREGISTRY_URL:-http://schema-registry:8081}
       # Secured cluster (SASL_SSL) — listed as down until `--profile security`
       # brings up kafka-secured and exports the public CA cert (ca.pem ONLY)
       # to the shared `security-certs` volume. Connects as the scoped,
@@ -111,7 +112,9 @@ services:
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
     ports:
       - "127.0.0.1:8081:8081"
-    read_only: true
+    # read_only omitted: the cp-schema-registry entrypoint runs
+    # /etc/confluent/docker/configure, which writes /etc/schema-registry
+    # at startup and fails on a read-only rootfs.
     tmpfs:
       - /tmp
     cap_drop: ["ALL"]
@@ -143,7 +146,7 @@ services:
       # (dots -> underscores). The image auto-formats storage on first start.
       KAFKA_NODE_ID: "2"
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-b:9093
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 2@kafka-b:9093
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-b:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
@@ -163,7 +166,9 @@ services:
     ports:
       # Host 9092 is taken by the primary; 9094 exposes kafka-b for checks.
       - "127.0.0.1:9094:9092"
-    read_only: true
+    # read_only intentionally omitted (same apache/kafka entrypoint
+    # constraint as the primary kafka service): the image regenerates
+    # /opt/kafka/config at startup and aborts on a read-only rootfs.
     tmpfs:
       - /tmp
     cap_drop: ["ALL"]
@@ -180,15 +185,19 @@ services:
       retries: 10
 
   mirror-maker:
-    # 7.7.0 matches cp-schema-registry 7.7.0; the image's default command is
-    # /bin/connect-mirror-maker /tmp/config/mm2.properties, so we only mount
-    # the config.
-    image: confluentinc/cp-kafka-mirror-maker:7.7.0
+    # MirrorMaker 2 in standalone mode, using the same apache/kafka image as
+    # the brokers (it ships /opt/kafka/bin/connect-mirror-maker.sh; note
+    # kafka-mirror-maker.sh in the same image is the deprecated MM1 tool).
+    # The old
+    # confluentinc/cp-kafka-mirror-maker image no longer exists on Docker
+    # Hub (pull: repository does not exist), so the profile could never
+    # start with it. Standalone MM2 reads the same mm2.properties format.
+    image: apache/kafka:3.7.0
     container_name: typekafka-mirror-maker
     profiles: ["mirror"]
+    entrypoint: ["/opt/kafka/bin/connect-mirror-maker.sh", "/tmp/config/mm2.properties"]
     volumes:
       - ./compose/mirror/mm2.properties:/tmp/config/mm2.properties:ro
-    read_only: true
     tmpfs:
       - /tmp
     cap_drop: ["ALL"]
@@ -462,7 +471,11 @@ services:
           cpus: "1.0"
           memory: "512M"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:${WEB_PORT}/api/health || exit 1"]
+      # $${...} escapes compose interpolation: the port expands from the
+      # CONTAINER env at healthcheck time (with a sane default), instead of
+      # the host env — on a fresh clone without .env the unescaped form
+      # produced http://localhost:/api/health and a permanently unhealthy web.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${WEB_PORT:-3000}/api/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -500,7 +513,9 @@ services:
           cpus: "1.0"
           memory: "512M"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:${CUSTOMER_VIEW_PORT}/health || exit 1"]
+      # $${...} escapes compose interpolation (container env + default), see
+      # the web healthcheck note above.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${CUSTOMER_VIEW_PORT:-3001}/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
