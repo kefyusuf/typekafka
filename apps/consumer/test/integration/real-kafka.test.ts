@@ -45,6 +45,14 @@ async function waitFor(
 
 const dockerAvailable = await isDockerAvailable();
 
+// CI sets REQUIRE_DOCKER=true: there, an unavailable Docker must FAIL the
+// suite loudly instead of silently skipping every integration test.
+if (!dockerAvailable && process.env.REQUIRE_DOCKER === 'true') {
+  throw new Error(
+    'REQUIRE_DOCKER=true but Docker is unavailable; refusing to silently skip the integration suite',
+  );
+}
+
 const noopLogger = {
   info: () => {},
   warn: () => {},

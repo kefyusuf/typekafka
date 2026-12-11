@@ -1,13 +1,25 @@
 # ---- build stage ----
-FROM node:22-alpine AS build
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS build
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+# Manifests first: the `npm ci` layer (including the native Confluent
+# binding download) is cached until a manifest or the lockfile changes —
+# not invalidated by every .ts edit.
+COPY package.json package-lock.json ./
 COPY tsconfig.base.json ./
-COPY packages ./packages
-COPY apps ./apps
+COPY packages/broker/package.json packages/broker/
+COPY packages/domain/package.json packages/domain/
+COPY packages/infra/package.json packages/infra/
+COPY apps/producer/package.json apps/producer/
+COPY apps/consumer/package.json apps/consumer/
+COPY apps/web/package.json apps/web/
+COPY apps/customer-view/package.json apps/customer-view/
 
 RUN npm ci
+
+# Sources only after dependencies are installed.
+COPY packages ./packages
+COPY apps ./apps
 
 # Build workspace packages (root tsconfig + per-package tsconfig).
 RUN npm run build --workspaces --if-present
@@ -16,7 +28,7 @@ RUN npm run build --workspaces --if-present
 RUN npm prune --omit=dev
 
 # ---- runtime stage ----
-FROM node:22-alpine AS runtime
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -24,10 +36,23 @@ ENV SERVICE_NAME=consumer
 
 RUN addgroup -S appuser && adduser -S appuser -G appuser
 
+# Only production artifacts enter the runtime image: pruned node_modules,
+# each package's manifest + compiled dist, and this app's manifest + dist
+# (no src/, test/, or tsconfig files).
+COPY --from=build --chown=appuser:appuser /app/package.json ./package.json
 COPY --from=build --chown=appuser:appuser /app/node_modules ./node_modules
-COPY --from=build --chown=appuser:appuser /app/packages ./packages
-COPY --from=build --chown=appuser:appuser /app/apps/consumer ./apps/consumer
+COPY --from=build --chown=appuser:appuser /app/packages/broker/package.json ./packages/broker/
+COPY --from=build --chown=appuser:appuser /app/packages/broker/dist ./packages/broker/dist
+COPY --from=build --chown=appuser:appuser /app/packages/domain/package.json ./packages/domain/
+COPY --from=build --chown=appuser:appuser /app/packages/domain/dist ./packages/domain/dist
+COPY --from=build --chown=appuser:appuser /app/packages/infra/package.json ./packages/infra/
+COPY --from=build --chown=appuser:appuser /app/packages/infra/dist ./packages/infra/dist
+COPY --from=build --chown=appuser:appuser /app/apps/consumer/package.json ./apps/consumer/
+COPY --from=build --chown=appuser:appuser /app/apps/consumer/dist ./apps/consumer/dist
 
 USER appuser
+
+EXPOSE 9465
+
 
 CMD ["node", "apps/consumer/dist/main.js"]
