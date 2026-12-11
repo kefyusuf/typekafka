@@ -220,6 +220,9 @@ describe('web server hardening', () => {
     const { join } = await import('node:path');
     const dir = mkdtempSync(join(tmpdir(), 'typekafka-static-'));
     writeFileSync(join(dir, 'index.html'), '<h1>demo</h1>');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(dir, 'assets'), { recursive: true });
+    writeFileSync(join(dir, 'assets', 'app-abc123.js'), 'console.log(1)');
     const s = await setupHardened({ staticDir: dir, httpBasicAuth: 'alice:secret' });
     running.push(s);
     try {
@@ -234,7 +237,16 @@ describe('web server hardening', () => {
         headers: { authorization: basicAuth('alice', 'secret') },
       });
       expect(authenticated.status).toBe(200);
+      // Entry document must revalidate; hashed assets are immutable.
+      expect(authenticated.headers.get('cache-control')).toContain('no-cache');
       expect(await authenticated.text()).toContain('<h1>demo</h1>');
+
+      const asset = await fetch(`http://127.0.0.1:${s.port}/assets/app-abc123.js`, {
+        headers: { authorization: basicAuth('alice', 'secret') },
+      });
+      expect(asset.status).toBe(200);
+      expect(asset.headers.get('cache-control')).toContain('immutable');
+      expect(asset.headers.get('cache-control')).toContain('max-age=31536000');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

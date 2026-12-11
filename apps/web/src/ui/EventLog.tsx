@@ -5,18 +5,23 @@ interface Props {
   events: TelemetryEvent[];
 }
 
-const TYPE_COLORS: Record<TelemetryEventType, string> = {
-  produced: '#4caf50',
-  consumed: '#2196f3',
-  parsed: '#9c27b0',
-  retrying: '#ff9800',
-  'retry-parked': '#ffc107',
-  'retry-scheduled': '#ffb74d',
-  'dead-lettered': '#f44336',
-  committed: '#009688',
-  'payment-recorded': '#3f51b5',
-  'invalid-to-dlq': '#e91e63',
-  'duplicate-skipped': '#607d8b',
+/**
+ * Badge colours: every entry meets WCAG 2.1 AA contrast >= 4.5:1 with
+ * white text (the previous palette had 8/11 failures, e.g. #ffc107 at
+ * 1.63:1). Verified by the contrast unit test.
+ */
+export const TYPE_COLORS: Record<TelemetryEventType, string> = {
+  produced: '#2e7d32',
+  consumed: '#1565c0',
+  parsed: '#6a1b9a',
+  retrying: '#bf360c',
+  'retry-parked': '#8d6e00',
+  'retry-scheduled': '#b45309',
+  'dead-lettered': '#c62828',
+  committed: '#00695c',
+  'payment-recorded': '#283593',
+  'invalid-to-dlq': '#ad1457',
+  'duplicate-skipped': '#455a64',
 };
 
 const CONCEPT_EXPLANATION: Record<string, string> = {
@@ -33,11 +38,19 @@ export function EventLog({ events }: Props) {
     <div style={{ marginTop: 24 }}>
       <h2>Live event log</h2>
       {events.length === 0 && <p>No events yet — place an order.</p>}
-      <ul style={{ listStyle: 'none', padding: 0 }}>
+      <ul
+        role="log"
+        aria-live="polite"
+        aria-label="Telemetry events"
+        style={{ listStyle: 'none', padding: 0 }}
+      >
         {events.map((event, i) => {
           const isNewRequest = i === 0 || events[i - 1]?.orderId !== event.orderId;
+          // Stable data-derived key (never the array index, which thrashes
+          // all 200 DOM nodes whenever the capped list shifts).
+          const stableKey = `${event.orderId}:${event.eventId}:${event.type}:${event.partition}@${event.offset}`;
           return (
-            <Fragment key={`${event.eventId}-${i}`}>
+            <Fragment key={stableKey}>
               {isNewRequest && (
                 <li style={{ marginTop: i === 0 ? 0 : 12 }}>
                   <hr
@@ -53,7 +66,13 @@ export function EventLog({ events }: Props) {
                 </li>
               )}
               <li
-                style={{ display: 'flex', gap: 12, padding: '8px 0', borderBottom: '1px solid #eee' }}
+                style={{
+                  display: 'flex',
+                  gap: 12,
+                  padding: '8px 0',
+                  borderBottom: '1px solid #eee',
+                  flexWrap: 'wrap',
+                }}
               >
                 <span
                   style={{

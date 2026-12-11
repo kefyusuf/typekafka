@@ -1,0 +1,27 @@
+/*
+ * Flow diagram pulse animation (extracted from the inline <style> tag so
+ * the strict CSP can rely on external styles for keyframes).
+ * The per-node pulse colour arrives via the --pulse custom property.
+ */
+@keyframes flowPulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--pulse, rgba(191, 54, 12, 0.45));
+  }
+  70% {
+    box-shadow: 0 0 0 9px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.flow-diagram-current {
+  animation: flowPulse 1.2s ease-in-out infinite;
+}
+
+/* WCAG 2.3.3: honour reduced-motion preferences — no pulsing. */
+@media (prefers-reduced-motion: reduce) {
+  .flow-diagram-current {
+    animation: none;
+  }
+}
