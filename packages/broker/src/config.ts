@@ -2,22 +2,39 @@ import type { MessageCodec } from './codec/index.js';
 
 export type BrokerDriver = 'in-memory' | 'confluent';
 
+export type SaslMechanism = 'PLAIN' | 'SCRAM-SHA-256' | 'SCRAM-SHA-512';
+
+export interface SaslOptions {
+  username: string;
+  password: string;
+  /** Defaults to `PLAIN`. */
+  mechanism?: SaslMechanism;
+}
+
+export interface SslOptions {
+  /** CA certificate file path (PEM) — required for self-signed brokers. */
+  ca?: string;
+  /** Client certificate file path (PEM) for mutual TLS. */
+  cert?: string;
+  /** Client private key file path (PEM) for mutual TLS. */
+  key?: string;
+  /** Password for an encrypted client private key (`ssl.key.password`). */
+  keyPassword?: string;
+  /** Inline PEM contents, used in preference to the path fields above. */
+  caPem?: string;
+  certPem?: string;
+  keyPem?: string;
+}
+
 export interface BrokerConnectionConfig {
   brokers: string[];
   clientId: string;
-  sasl?: {
-    username: string;
-    password: string;
-  };
-  /** TLS for the confluent driver: paths to PEM files on disk. */
-  ssl?: {
-    /** CA certificate (PEM) — required for self-signed brokers. */
-    ca?: string;
-    /** Client certificate (PEM) for mutual TLS. */
-    cert?: string;
-    /** Client private key (PEM) for mutual TLS. */
-    key?: string;
-  };
+  sasl?: SaslOptions;
+  /**
+   * TLS for the confluent driver: `true` for TLS with driver defaults, or an
+   * options object with PEM file paths / inline PEM material.
+   */
+  ssl?: boolean | SslOptions;
 }
 
 /**

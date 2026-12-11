@@ -31,8 +31,6 @@ export interface ProduceOptions {
   key?: string | null;
   headers?: Record<string, string | string[]>;
   partition?: number;
-  /** Enables broker-level idempotence where supported. Defaults to true. */
-  idempotent?: boolean;
 }
 
 export interface ProduceResult {
@@ -42,13 +40,23 @@ export interface ProduceResult {
 }
 
 export interface ConsumeOptions {
-  /** Consumer group id. In-memory driver uses it to route messages. */
+  /**
+   * Consumer group id. Confluent driver: real Kafka group membership.
+   * In-memory driver: subscriptions are independent (no shared group
+   * offsets); the id is recorded for observability only — see the driver
+   * capability matrix.
+   */
   groupId?: string;
   /** Number of concurrent handler invocations. Defaults to 1. */
   concurrency?: number;
   /** When true, offsets are committed only after the handler resolves. */
   manualCommit?: boolean;
   fromBeginning?: boolean;
+  /**
+   * Partition assignor strategy names (confluent driver). Defaults to
+   * `['cooperative-sticky']`. Ignored by the in-memory driver.
+   */
+  partitionAssignors?: string[];
 }
 
 export interface TopicConfig {
@@ -57,10 +65,6 @@ export interface TopicConfig {
   replicationFactor?: number;
   /** Optional per-topic config overrides (retention, cleanup, ...). */
   configEntries?: Record<string, string>;
-}
-
-export interface TopicOptions {
-  fromBeginning?: boolean;
 }
 
 /**
@@ -75,7 +79,7 @@ export interface ConsumeContext {
 export type ConsumeHandler<T> = (
   message: KafkaMessage<T>,
   context: ConsumeContext,
-) => Promise<void>;
+) => Promise<void> | void;
 
 export type Disposer = () => Promise<void>;
 

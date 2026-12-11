@@ -147,4 +147,146 @@ describe('InMemoryBrokerAdapter', () => {
 
     await broker.disconnect();
   });
+
+  it('serializes dispatch FIFO at concurrency 1 (per-partition order, no parallel fan-out)', async () => {
+    const broker = makeBroker();
+    await broker.connect();
+    await broker.createTopics([{ name: 't', numPartitions: 1 }]);
+
+    const events: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const dispose = await broker.consume(
+      ['t'],
+      async (message) => {
+        const n = (message.value as { n: number }).n;
+        active++;
+        maxActive = Math.max(maxActive, active);
+        events.push(`start:${n}`);
+        // Earlier messages are SLOWER: under unbounded parallel dispatch
+        // they would finish last and reorder completions.
+        await new Promise((r) => setTimeout(r, (6 - n) * 10));
+        events.push(`end:${n}`);
+        active--;
+      },
+      { concurrency: 1 },
+    );
+
+    for (let n = 1; n <= 5; n++) {
+      await broker.produce('t', { n });
+    }
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(maxActive).toBe(1);
+    expect(events).toEqual([
+      'start:1', 'end:1',
+      'start:2', 'end:2',
+      'start:3', 'end:3',
+      'start:4', 'end:4',
+      'start:5', 'end:5',
+    ]);
+
+    await dispose();
+    await broker.disconnect();
+  });
+
+  it('drops queued records after dispose instead of delivering them', async () => {
+    const broker = makeBroker();
+    await broker.connect();
+    await broker.createTopics([{ name: 't', numPartitions: 1 }]);
+
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => { releaseFirst = r; });
+    const handled: number[] = [];
+    const dispose = await broker.consume(
+      ['t'],
+      async (message) => {
+        const n = (message.value as { n: number }).n;
+        if (n === 1) await gate;
+        handled.push(n);
+      },
+      { concurrency: 1 },
+    );
+
+    await broker.produce('t', { n: 1 });
+    await broker.produce('t', { n: 2 });
+    await broker.produce('t', { n: 3 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    await dispose();
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(handled).toEqual([1]);
+
+    await broker.disconnect();
+  });
+
+  it('stamps messages with epoch-millisecond timestamps like the real driver', async () => {
+    const broker = makeBroker();
+    await broker.connect();
+    await broker.createTopics([{ name: 't', numPartitions: 1 }]);
+
+    let timestamp = '';
+    const dispose = await broker.consume(['t'], async (message) => {
+      timestamp = message.timestamp;
+    });
+    const before = Date.now();
+    await broker.produce('t', { n: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    const after = Date.now();
+
+    expect(timestamp).toMatch(/^\d{13}$/);
+    const parsed = Number(timestamp);
+    expect(parsed).toBeGreaterThanOrEqual(before);
+    expect(parsed).toBeLessThanOrEqual(after);
+
+    await dispose();
+    await broker.disconnect();
+  });
+
+  it('enforces connect()/autoConnect like the confluent adapter', async () => {
+    const strict = makeBroker();
+    await expect(strict.produce('t', { n: 1 })).rejects.toBeInstanceOf(BrokerStateError);
+    await expect(strict.consume(['t'], async () => {})).rejects.toBeInstanceOf(BrokerStateError);
+    await strict.disconnect();
+
+    const lax = createBroker({
+      driver: 'in-memory',
+      connection: { brokers: ['in-memory://'], clientId: 'test' },
+      autoConnect: true,
+    } satisfies BrokerConfig);
+    await lax.createTopics([{ name: 't', numPartitions: 1 }]);
+    const result = await lax.produce('t', { n: 1 });
+    expect(lax.isConnected).toBe(true);
+    expect(result.offset).toBe('0');
+    await lax.disconnect();
+  });
+
+  it('healthCheck reflects lifecycle state', async () => {
+    const broker = makeBroker();
+    expect(await broker.healthCheck?.()).toBe(false);
+    await broker.connect();
+    expect(await broker.healthCheck?.()).toBe(true);
+    await broker.disconnect();
+    expect(await broker.healthCheck?.()).toBe(false);
+  });
+
+  it('assigns sequential per-partition offsets across many produces', async () => {
+    const broker = makeBroker();
+    await broker.connect();
+    await broker.createTopics([{ name: 't', numPartitions: 2 }]);
+
+    const offsetsByPartition: string[][] = [[], []];
+    for (let i = 0; i < 50; i++) {
+      const result = await broker.produce('t', { n: i }, { key: i % 2 === 0 ? 'a' : 'b' });
+      offsetsByPartition[result.partition]!.push(result.offset);
+    }
+
+    for (const offsets of offsetsByPartition) {
+      expect(offsets).toEqual(offsets.map((_, index) => String(index)));
+    }
+
+    await broker.disconnect();
+  });
 });

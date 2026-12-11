@@ -21,6 +21,14 @@ export interface IMessageBroker {
   disconnect(): Promise<void>;
   readonly isConnected: boolean;
 
+  /**
+   * Active connectivity probe against the underlying driver (as opposed to
+   * `isConnected`, which only reflects local lifecycle state). Optional for
+   * custom port implementations. Resolves `false` instead of throwing when
+   * the broker is unreachable.
+   */
+  healthCheck?(): Promise<boolean>;
+
   createTopics(topics: TopicConfig[]): Promise<void>;
   listTopics(): Promise<string[]>;
 

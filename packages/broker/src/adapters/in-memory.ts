@@ -33,11 +33,13 @@ interface Subscription {
   topics: Set<string>;
   handler: ConsumeHandler<unknown>;
   options: ConsumeOptions;
+  /** Recorded for observability; in-memory subscriptions do not share group offsets. */
+  groupId?: string;
   fromSequence: number;
   disposed: boolean;
   /** Number of handler invocations currently in flight (concurrency pool). */
   active: number;
-  /** Records waiting for a free concurrency slot. */
+  /** Records waiting for a free concurrency slot (FIFO). */
   queue: StoredRecord[];
 }
 
@@ -65,6 +67,10 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
   private records: StoredRecord[] = [];
   private nextSequence = 0;
   private connected = false;
+  /** O(1) per-(topic,partition) next-offset counters (no full scans on produce). */
+  private readonly nextOffsets = new Map<string, number>();
+  /** Last committed next-offset per (groupId, topic, partition); bookkeeping only — the in-memory driver never redelivers. */
+  private readonly committedOffsets = new Map<string, string>();
 
   private readonly codec: MessageCodec;
 
@@ -86,10 +92,26 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     this.connected = false;
     this.records = [];
     this.topics = new Map();
+    this.nextOffsets.clear();
+    this.committedOffsets.clear();
     this.emitter.removeAllListeners();
   }
 
+  /** Mirrors the Confluent adapter: auto-connect only when configured to. */
+  private async ensureReady(): Promise<void> {
+    if (this.connected) return;
+    if (!this.config.autoConnect) {
+      throw new BrokerStateError('Broker is not connected. Call connect() first.');
+    }
+    await this.connect();
+  }
+
+  async healthCheck(): Promise<boolean> {
+    return this.connected;
+  }
+
   async createTopics(topics: TopicConfig[]): Promise<void> {
+    await this.ensureReady();
     for (const topic of topics) {
       const existing = this.topics.get(topic.name);
       const partitions = topic.numPartitions ?? 1;
@@ -98,6 +120,7 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
   }
 
   async listTopics(): Promise<string[]> {
+    await this.ensureReady();
     return [...this.topics.keys()];
   }
 
@@ -106,6 +129,7 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     value: T,
     options: ProduceOptions = {},
   ): Promise<ProduceResult> {
+    await this.ensureReady();
     const topicMeta = this.topics.get(topic);
     if (!topicMeta) {
       throw new BrokerStateError(`Topic "${topic}" does not exist. Create it first.`);
@@ -123,10 +147,9 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
         'messaging.destination_partition': partition,
       },
       async () => {
-        const lastOffset =
-          this.records
-            .filter((r) => r.topic === topic && r.partition === partition)
-            .reduce((max, r) => Math.max(max, r.offset), -1) + 1;
+        const counterKey = `${topic}|${partition}`;
+        const lastOffset = this.nextOffsets.get(counterKey) ?? 0;
+        this.nextOffsets.set(counterKey, lastOffset + 1);
 
         const record: StoredRecord = {
           id: randomUUID(),
@@ -136,7 +159,9 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
           key: options.key ?? null,
           value: await this.codec.serialize(topic, value),
           headers: injectTraceContext(options.headers),
-          timestamp: new Date().toISOString(),
+          // Epoch-millisecond string, matching the real driver (librdkafka)
+          // timestamp format — NOT ISO-8601.
+          timestamp: String(Date.now()),
           sequence: this.nextSequence++,
         };
 
@@ -154,10 +179,12 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     handler: ConsumeHandler<T>,
     options: ConsumeOptions = {},
   ): Promise<Disposer> {
+    await this.ensureReady();
     const subscription: Subscription = {
       topics: new Set(topics),
       handler: handler as ConsumeHandler<unknown>,
       options,
+      groupId: options.groupId,
       fromSequence: this.nextSequence,
       disposed: false,
       active: 0,
@@ -184,6 +211,7 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
 
     return async () => {
       subscription.disposed = true;
+      subscription.queue.length = 0;
       this.emitter.off('message', onMessage);
     };
   }
@@ -202,7 +230,16 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     );
   }
 
+  private recordCommit(subscription: Subscription, record: StoredRecord): void {
+    const group = subscription.groupId ?? 'anonymous';
+    this.committedOffsets.set(
+      `${group}|${record.topic}|${record.partition}`,
+      (BigInt(record.offset) + 1n).toString(),
+    );
+  }
+
   private async dispatch(record: StoredRecord, subscription: Subscription): Promise<void> {
+    if (subscription.disposed) return;
     // Mirror the Confluent adapter: a deserialization failure is delivered to
     // the handler (tagged with `deserializationError`, raw payload as value)
     // so the consumer pipeline can DLQ it instead of losing the record here.
@@ -226,11 +263,15 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
       timestamp: record.timestamp,
     };
 
-    // In-memory driver has no real offsets to commit; the hook exists so the
-    // handler pipeline (parse/retry/DLQ/commit) is exercised identically to
-    // the real Kafka driver.
+    // The in-memory driver records commits (per group/topic/partition) but
+    // never redelivers uncommitted records after a handler failure — commits
+    // are bookkeeping that lets the pipeline exercise the same commit() calls
+    // as on the real driver. `memoryAutoCommit` (default on) additionally
+    // records a commit after the handler resolves, mirroring auto-commit.
     const context: ConsumeContext = {
-      commit: async () => {},
+      commit: async () => {
+        this.recordCommit(subscription, record);
+      },
     };
 
     try {
@@ -244,9 +285,14 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
           partition: message.partition,
           offset: message.offset,
         },
-        () => subscription.handler(message, context),
+        async () => {
+          await subscription.handler(message, context);
+        },
         parentContext,
       );
+      if (this.config.memoryAutoCommit !== false) {
+        this.recordCommit(subscription, record);
+      }
     } catch (error) {
       // Handler errors are surfaced through the app's retry/DLQ wrapper.
       // Log so dispatch regressions are visible instead of silently swallowed.
@@ -259,37 +305,36 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
   }
 
   /**
-   * Dispatch a record respecting the subscription's `concurrency` limit.
-   * With `concurrency <= 1` dispatch is serialized; otherwise a small pool
-   * of at most `concurrency` in-flight handlers runs concurrently.
+   * Enqueue a record for FIFO dispatch. A single pump per subscription drains
+   * the queue while respecting the `concurrency` limit: with
+   * `concurrency <= 1` records are therefore delivered strictly one at a
+   * time in produce order (per-partition FIFO, matching a single-partition-
+   * consumed-concurrently=1 Kafka consumer), never in unbounded parallel.
+   * Disposed subscriptions drop queued records instead of delivering them.
    */
   private enqueueDispatch(record: StoredRecord, subscription: Subscription): void {
-    const limit = subscription.options.concurrency ?? 1;
-    if (limit <= 1) {
-      void this.dispatch(record, subscription).catch(() => {
-        /* dispatch handles its own errors */
-      });
-      return;
-    }
-
-    if (subscription.active < limit) {
-      subscription.active++;
-      void this.runPooled(record, subscription);
-    } else {
-      subscription.queue.push(record);
-    }
+    if (subscription.disposed) return;
+    subscription.queue.push(record);
+    void this.pump(subscription);
   }
 
-  private async runPooled(record: StoredRecord, subscription: Subscription): Promise<void> {
-    try {
-      await this.dispatch(record, subscription);
-    } finally {
-      const next = subscription.queue.shift();
-      if (next) {
-        void this.runPooled(next, subscription);
-      } else {
-        subscription.active--;
-      }
+  private async pump(subscription: Subscription): Promise<void> {
+    const limit = Math.max(1, subscription.options.concurrency ?? 1);
+    while (
+      !subscription.disposed &&
+      subscription.active < limit &&
+      subscription.queue.length > 0
+    ) {
+      const record = subscription.queue.shift() as StoredRecord;
+      subscription.active++;
+      void this.dispatch(record, subscription)
+        .catch(() => {
+          /* dispatch handles its own errors */
+        })
+        .finally(() => {
+          subscription.active--;
+          void this.pump(subscription);
+        });
     }
   }
 }
