@@ -22,7 +22,7 @@ export const createNotificationHandler = (
   // when handed a real pino logger.
   log: { info(fields: Record<string, unknown>, msg?: string): void },
 ): EventHandler<OrderCreated> => {
-  return async (order) => {
+  return (order) => {
     log.info(
       {
         eventId: order.eventId,
@@ -36,7 +36,8 @@ export const createNotificationHandler = (
 
     // Simulate a transient side-effect failure that the retry pipeline handles.
     if (order.totalCents > OVERSIZED_THRESHOLD_CENTS) {
-      throw new Error('notification provider timed out (simulated retry)');
+      return Promise.reject(new Error('notification provider timed out (simulated retry)'));
     }
+    return Promise.resolve();
   };
 };

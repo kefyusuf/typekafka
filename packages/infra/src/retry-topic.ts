@@ -217,7 +217,7 @@ function pickHeader(
 ): string | undefined {
   const value = headers?.[name];
   if (value === undefined || value === null) return undefined;
-  return Array.isArray(value) ? (value[0] as string | undefined) : value;
+  return Array.isArray(value) ? value[0] : value;
 }
 
 export function createRetryTopicScheduler(

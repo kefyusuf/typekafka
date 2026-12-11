@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createBroker, type IMessageBroker } from '@typekafka/broker';
-import { TELEMETRY_TOPIC } from '@typekafka/domain';
+import { TELEMETRY_TOPIC } from '@typekafka/domain/telemetry';
 import { createLogger } from '../src/logger.js';
 import { createTelemetryClient } from '../src/telemetry.js';
 

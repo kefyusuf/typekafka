@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { createBroker } from '@typekafka/broker';
 import {
   CUSTOMER_TOPIC,
-  TELEMETRY_TOPIC,
   TOPIC_ORDER_CREATED,
   TOPIC_PAYMENT_COMPLETED,
+  eventSchemas,
+  type EventTopic,
 } from '@typekafka/domain';
+import { TELEMETRY_TOPIC } from '@typekafka/domain/telemetry';
 import {
   buildBrokerConfig,
   createLogger,
@@ -67,6 +69,14 @@ async function main(): Promise<void> {
     store: outboxStore,
     logger,
     onPublished: makeProducedHook(telemetry, metrics),
+    // One validation boundary (#61): stored outbox payloads are re-validated
+    // against the domain schemas at publish time — the same parse the typed
+    // publisher performs — so invalid stored events dead-end in quarantine
+    // (via relay failure accounting) instead of reaching the broker.
+    validateEvent: (topic, payload) => {
+      const schema = eventSchemas[topic as EventTopic];
+      if (schema) schema.parse(payload);
+    },
   });
 
   const server = createWebServer({
@@ -81,7 +91,7 @@ async function main(): Promise<void> {
     httpBasicAuth: config.httpBasicAuth,
   });
 
-  const { close } = await server.start(config.webPort);
+  const started = await server.start(config.webPort);
   logger.info({ port: config.webPort }, 'web UI listening');
 
   // LIFO registration: HTTP close (incl. relay/consumer drain inside
@@ -91,7 +101,7 @@ async function main(): Promise<void> {
       { name: 'tracing', shutdown: () => tracing.shutdown() },
       { name: 'outbox-db', shutdown: () => db.close() },
       { name: 'broker', shutdown: () => broker.disconnect() },
-      { name: 'web-server', shutdown: () => close() },
+      { name: 'web-server', shutdown: () => started.close() },
     ],
     { logger },
   );

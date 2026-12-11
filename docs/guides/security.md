@@ -16,8 +16,9 @@ Everything lives behind the `security` compose profile (`docker compose --profil
 
 | Service | What it is |
 |---|---|
-| `kafka-secured` | A second single-node KRaft cluster (`apache/kafka:3.7.0`) with a **SASL_SSL** listener on `9095`, PLAIN users `admin` (super user) + `app`, and `AclAuthorizer` enforcing topic-scoped ACLs |
-| `security-init` | One-shot job that provisions the `app` user's ACLs against the secured cluster as `admin`, then exits |
+| `kafka-secured` | A second single-node KRaft cluster (`apache/kafka:3.7.0`) with a **SASL_SSL** listener on `9095`, PLAIN users `admin` (super user) + `app` + `ui` (read-only), and the KRaft `StandardAuthorizer` enforcing topic-scoped ACLs |
+| `security-certs-init` | One-shot job that provisions the broker keystore/JAAS into the broker-only volume and exports only `ca.pem` to the shared volume |
+| `security-init` | One-shot job that provisions least-privilege ACLs for `app`/`ui` against the secured cluster as `admin`, then exits |
 | `producer-secured` | The normal producer image pointed at `kafka-secured:9095` with the `app` credentials + CA path |
 | `consumer-secured` | The normal consumer image, same credentials, long-running worker |
 
@@ -26,7 +27,7 @@ The base stack is untouched — the primary `kafka` cluster stays plaintext and 
 > **Unauthenticated UIs — keep them off untrusted networks.** The observability and security compose profiles publish management UIs with **no authentication**:
 > - `kafka-ui` on **8080** (cluster/topic browsing, SASL creds in its config)
 > - `prometheus` on **9090** (metrics, target scraping config)
-> - `grafana` on **3002** (dashboards; anonymous viewing enabled via `GF_USERS_ALLOW_SIGN_UP: "false"` but no login required)
+> - `grafana` on **3002** (dashboards; login required with the demo `admin` password — `GF_USERS_ALLOW_SIGN_UP: "false"` only disables account creation)
 >
 > These are demo conveniences. Do not expose them to untrusted networks; for anything beyond `localhost`, put them behind an authenticating reverse proxy or remove their `ports:` mappings.
 
@@ -49,15 +50,19 @@ producer-secured / consumer-secured        User:app: least-privilege on orders./
 
 ## Authentication — SASL/PLAIN
 
-The SASL_SSL listener runs **PLAIN** (username + password), with two principals defined via the broker's JAAS config env:
+The SASL_SSL listener runs **PLAIN** (username + password), with three principals defined in the broker JAAS file that `security-certs-init` generates into the broker-only volume (loaded via `KAFKA_OPTS=-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_jaas.conf`, regenerated on every start so password rotation via `.env` takes effect):
 
 ```
-KAFKA_LISTENER_NAME_SASL_SSL_PLAIN_SASL_JAAS_CONFIG=...PlainLoginModule required \
-  username="admin" password="admin-secret" user_admin="admin-secret" user_app="app-secret";
+KafkaServer {
+  org.apache.kafka.common.security.plain.PlainLoginModule required
+  username="admin" password="admin-secret"
+  user_admin="admin-secret" user_app="app-secret" user_ui="ui-secret";
+};
 ```
 
 - `admin` — the super user that runs the init job and admin tooling.
 - `app` — the identity the secured producer/consumer connect as.
+- `ui` — the read-only identity kafka-ui connects as (never the superuser).
 
 ### Protocol auto-selection (Node driver)
 
@@ -85,10 +90,10 @@ Clients do **server-auth only**: they trust the broker's certificate via the CA 
 
 ## Authorization — topic-scoped ACLs
 
-`kafka-secured` runs the `AclAuthorizer` with a deny-by-default posture:
+`kafka-secured` runs the KRaft `StandardAuthorizer` (KIP-801 stores ACLs in the cluster metadata log) with a deny-by-default posture:
 
 ```
-KAFKA_AUTHORIZER_CLASS_NAME: kafka.security.authorizer.AclAuthorizer
+KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
 KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
 KAFKA_SUPER_USERS: User:admin;User:ANONYMOUS
 ```
@@ -145,9 +150,9 @@ Manual spot-checks:
 1. **ACLs are listed** — from inside the secured broker, with the admin client:
    ```bash
    docker compose exec kafka-secured /opt/kafka/bin/kafka-acls.sh \
-     --bootstrap-server localhost:9095 --command-config /tmp/security/admin-client.properties --list
+     --bootstrap-server localhost:9095 --command-config /tmp/admin-client.properties --list
    ```
-   You should see the `User:app` entries (prefixed `orders`/`payments`/`telemetry` + literal `customers` + group `'*'`).
+   You should see the least-privilege `User:app` entries (dot-prefixed `orders.`/`payments.`/`telemetry.` + literal `customers` + the `notification-service` group only) and the read-only `User:ui` entries. (`/tmp/admin-client.properties` is generated on the fly by the broker healthcheck from the container env.)
 2. **The pipeline ran over SASL_SSL** — `docker compose logs producer-secured` shows `event produced` lines, and `docker compose logs -f consumer-secured` shows `payment recorded` / `notification: order placed` — all authenticated as `app` over TLS.
 3. **Topic access is enforced** — list topics with the admin creds (works, `admin` is super), then confirm the `app` user's view is limited to the whitelist above.
 
@@ -165,17 +170,21 @@ producer-secured  producer finished, disconnecting
 consumer-secured  notification: order placed
 consumer-secured  payment recorded  orderId=ORD-00001 ...
 consumer-secured  retry handler failed, will retry        # simulated notification timeout -> retry
-consumer-secured  retry message parked until next-deliver-at
+consumer-secured  retry handler exhausted, re-scheduling on next retry tier
 ```
 
-ACL table actually provisioned:
+ACL table actually provisioned (least-privilege shape):
 
 ```
-Current ACLs for resource `ResourcePattern(resourceType=TOPIC, name=orders,    patternType=PREFIXED)`: (principal=User:app, host=*, operation=ALL, permissionType=ALLOW)
-Current ACLs for resource `ResourcePattern(resourceType=TOPIC, name=payments,  patternType=PREFIXED)`: (principal=User:app, host=*, operation=ALL, permissionType=ALLOW)
-Current ACLs for resource `ResourcePattern(resourceType=TOPIC, name=telemetry, patternType=PREFIXED)`: (principal=User:app, host=*, operation=ALL, permissionType=ALLOW)
-Current ACLs for resource `ResourcePattern(resourceType=TOPIC, name=customers, patternType=LITERAL)`: (principal=User:app, host=*, operation=ALL, permissionType=ALLOW)
-Current ACLs for resource `ResourcePattern(resourceType=GROUP, name=*,          patternType=LITERAL)`: (principal=User:app, host=*, operation=READ, permissionType=ALLOW)
+ResourcePattern(resourceType=TOPIC, name=orders.,   patternType=PREFIXED): User:app READ/WRITE/DESCRIBE/CREATE
+ResourcePattern(resourceType=TOPIC, name=payments., patternType=PREFIXED): User:app READ/WRITE/DESCRIBE/CREATE
+ResourcePattern(resourceType=TOPIC, name=telemetry.,patternType=PREFIXED): User:app WRITE/DESCRIBE/CREATE
+ResourcePattern(resourceType=TOPIC, name=customers, patternType=LITERAL):  User:app READ/WRITE/DESCRIBE/CREATE
+ResourcePattern(resourceType=GROUP, name=notification-service, patternType=LITERAL): User:app READ
+ResourcePattern(resourceType=TRANSACTIONAL_ID, name=typekafka-, patternType=PREFIXED): User:app WRITE/DESCRIBE
+ResourcePattern(resourceType=CLUSTER, name=kafka-cluster,      patternType=LITERAL):  User:ui DESCRIBE
+ResourcePattern(resourceType=TOPIC, name=*,                     patternType=LITERAL):  User:ui READ/DESCRIBE
+ResourcePattern(resourceType=GROUP, name=*,                     patternType=LITERAL):  User:ui DESCRIBE
 ```
 
 Two denials the broker enforces:
@@ -197,7 +206,7 @@ ACLs are real. The `app` principal authenticates fine but is restricted to its w
 MSYS_NO_PATHCONV=1 docker compose exec kafka-secured /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server localhost:9095 --topic orders.created \
   --from-beginning --max-messages 1 --timeout-ms 15000 \
-  --consumer.config /tmp/security/admin-client.properties \
+  --consumer.config /tmp/admin-client.properties \
   --consumer-property 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="app" password="WRONG";'
 # -> SaslAuthenticationException: Invalid username or password
 
@@ -205,7 +214,7 @@ MSYS_NO_PATHCONV=1 docker compose exec kafka-secured /opt/kafka/bin/kafka-consol
 MSYS_NO_PATHCONV=1 docker compose exec kafka-secured /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server localhost:9095 --topic test.deny \
   --from-beginning --max-messages 1 --timeout-ms 15000 \
-  --consumer.config /tmp/security/admin-client.properties \
+  --consumer.config /tmp/admin-client.properties \
   --consumer-property 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="app" password="app-secret";'
 # -> TopicAuthorizationException: Not authorized to access topics: [test.deny]
 ```
@@ -215,9 +224,9 @@ The first proves **authentication** is enforced; the second proves **authorizati
 ## Troubleshooting
 
 - **`unable to find valid certification path` / PKIX errors** — the client can't verify the broker's certificate. `BROKER_SSL_CA_PATH` is missing, wrong, or points at an empty path; confirm `/certs/ca.pem` exists in the app container (`docker compose exec producer-secured cat /certs/ca.pem`).
-- **`SASL authentication failed`** — credentials don't match a JAAS user. Check `BROKER_SASL_USERNAME` / `BROKER_SASL_PASSWORD` against the `user_*` entries in `KAFKA_LISTENER_NAME_SASL_SSL_PLAIN_SASL_JAAS_CONFIG`.
+- **`SASL authentication failed`** — credentials don't match a JAAS user. Check `BROKER_SASL_USERNAME` / `BROKER_SASL_PASSWORD` against the `user_*` entries in the generated `/etc/kafka/secrets/kafka_jaas.conf` (regenerated by `security-certs-init` from `.env` on every start).
 - **`TOPIC_AUTHORIZATION_FAILED` / `GROUP_AUTHORIZATION_FAILED`** — the client authenticated but has no ACL for the resource. Check `docker compose logs security-init` completed, or rerun `docker compose run --rm security-init`; remember `allow.everyone.if.no.acl.found=false` denies everything not explicitly granted.
-- **CLI tools can't connect** — they don't read the app env vars. The repo ships `compose/security/admin-client.properties` (SASL_SSL + PEM truststore `ssl.truststore.type=PEM` → `ca.pem`) for `kafka-acls.sh` / `kafka-topics.sh`.
+- **CLI tools can't connect** — they don't read the app env vars. `security-init` generates an admin client properties file at runtime from the environment (SASL_SSL + PEM truststore `ssl.truststore.type=PEM` → `/certs/ca.pem` in the shared volume, `0600`); no password file is stored in the repo. Inside `kafka-secured`, the healthcheck's generated `/tmp/admin-client.properties` serves the same purpose.
 - **Healthcheck keeps failing / stale certs** — the `security-certs` volume is reused across runs; `docker compose down -v` to regenerate certs and start clean.
 
 ## What changes, what doesn't
@@ -237,7 +246,7 @@ HTTP_BASIC_AUTH=user:password
 
 - **Apps (web, customer-view)** — `createBasicAuthMiddleware` (`packages/infra/src/http-auth.ts`) is applied to every route except the health probe (`/api/health`, `/health`), which stays open so orchestrators can keep probing without credentials. When `HTTP_BASIC_AUTH` is unset the middleware is a no-op passthrough.
 - **Standalone metrics server** — the `producer`/`consumer` prometheus exporter (`startMetricsServer`) challenges `/metrics` with the same `HTTP_BASIC_AUTH` when set.
-- **Constant-time** — credentials are compared with `crypto.timingSafeEqual` (equal-length buffers only); the password is never logged.
+- **Constant-time, length-hiding** — candidate and expected credentials are HMAC-digested (per-process random key) and compared with `crypto.timingSafeEqual` over fixed-length digests, so neither length leaks; the password is never logged.
 - **Health probes** — `/api/health` and `/health` never require auth, so k8s/Docker healthchecks keep working under auth.
 
 The credential is plain text (`user:password`) and is **demo-only**. For production, source it from a secrets manager / injected secret rather than an `.env` file, and restrict the prometheus port to a trusted network behind an authenticating reverse proxy.
@@ -247,7 +256,7 @@ The management UIs are also locked down when their env vars are set:
 | UI | Env | Effect |
 |---|---|---|
 | Grafana | `GRAFANA_ADMIN_PASSWORD` | Sets `GF_SECURITY_ADMIN_PASSWORD` (default `admin`) |
-| kafka-ui | `KAFKA_UI_USERNAME` / `KAFKA_UI_PASSWORD` | Configures `AUTH_TYPE=LOGIN_FORM` login |
+| kafka-ui | `KAFKA_UI_PASSWORD` | Password for the read-only broker principal `User:ui` (the UI itself stays unauthenticated and localhost-bound; `AUTH_TYPE=LOGIN_FORM` is opt-in only — see the compose comment) |
 | web / customer-view | `HTTP_BASIC_AUTH` | `Authorization: Basic` challenge on all non-health routes |
 
 All three are OFF (open) until you provide a value — the default compose experience is unchanged.

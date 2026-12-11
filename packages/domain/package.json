@@ -3,19 +3,42 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "Pure domain contracts: Zod event schemas, topic registry, customer aggregation reducer.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kefyusuf/typekafka.git",
+    "directory": "packages/domain"
+  },
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./telemetry": {
+      "types": "./dist/events/telemetry.d.ts",
+      "import": "./dist/events/telemetry.js"
+    },
+    "./testing": {
+      "types": "./dist/sample/sample-events.d.ts",
+      "import": "./dist/sample/sample-events.js"
+    },
+    "./handlers": {
+      "types": "./dist/handlers/notification-handler.d.ts",
+      "import": "./dist/handlers/notification-handler.js"
     }
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

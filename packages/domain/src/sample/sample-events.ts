@@ -33,6 +33,8 @@ export function createSampleOrder(seq: number): OrderCreated {
     occurredAt: new Date().toISOString(),
     orderId: `ORD-${String(seq).padStart(5, '0')}`,
     customerId: `CUST-100${(seq % 3) + 1}`,
+    currency: 'USD',
+    schemaVersion: 1,
     items,
     totalCents: items.reduce((sum, i) => sum + i.quantity * i.priceCents, 0),
   };
@@ -46,6 +48,9 @@ export function createSamplePayment(order: OrderCreated): PaymentCompleted {
     occurredAt: new Date().toISOString(),
     orderId: order.orderId,
     paymentId: `PAY-${randomUUID().slice(0, 8).toUpperCase()}`,
+    customerId: order.customerId,
+    currency: order.currency,
+    schemaVersion: 1,
     amountCents: order.totalCents,
     method: pick(PAYMENT_METHODS),
   };

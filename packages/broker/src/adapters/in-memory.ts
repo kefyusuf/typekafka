@@ -83,19 +83,21 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     return this.connected;
   }
 
-  async connect(): Promise<void> {
-    if (this.connected) return;
+  connect(): Promise<void> {
+    if (this.connected) return Promise.resolve();
     this.connected = true;
     this.topics = new Map(this.topics);
+    return Promise.resolve();
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
     this.connected = false;
     this.records = [];
     this.topics = new Map();
     this.nextOffsets.clear();
     this.committedOffsets.clear();
     this.emitter.removeAllListeners();
+    return Promise.resolve();
   }
 
   /** Mirrors the Confluent adapter: auto-connect only when configured to. */
@@ -107,8 +109,8 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     await this.connect();
   }
 
-  async healthCheck(): Promise<boolean> {
-    return this.connected;
+  healthCheck(): Promise<boolean> {
+    return Promise.resolve(this.connected);
   }
 
   async createTopics(topics: TopicConfig[]): Promise<void> {
@@ -228,10 +230,11 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
       }
     }
 
-    return async () => {
+    return () => {
       subscription.disposed = true;
       subscription.queue.length = 0;
       this.emitter.off('message', onMessage);
+      return Promise.resolve();
     };
   }
 
@@ -243,9 +246,11 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     return this.consume(topics, handler, { ...options, fromBeginning: false });
   }
 
-  async beginTransaction(): Promise<MessageTransaction> {
-    throw new BrokerError(
-      'In-memory broker does not support transactions; use BROKER_DRIVER=confluent (see the driver capability matrix).',
+  beginTransaction(): Promise<MessageTransaction> {
+    return Promise.reject(
+      new BrokerError(
+        'In-memory broker does not support transactions; use BROKER_DRIVER=confluent (see the driver capability matrix).',
+      ),
     );
   }
 
@@ -288,8 +293,9 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     // as on the real driver. `memoryAutoCommit` (default on) additionally
     // records a commit after the handler resolves, mirroring auto-commit.
     const context: ConsumeContext = {
-      commit: async () => {
+      commit: () => {
         this.recordCommit(subscription, record);
+        return Promise.resolve();
       },
     };
 
@@ -345,7 +351,7 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     void this.pump(subscription);
   }
 
-  private async pump(subscription: Subscription): Promise<void> {
+  private pump(subscription: Subscription): void {
     const limit = Math.max(1, subscription.options.concurrency ?? 1);
     while (
       !subscription.disposed &&

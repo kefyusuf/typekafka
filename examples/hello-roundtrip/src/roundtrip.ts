@@ -1,10 +1,6 @@
 import { createBroker } from '@typekafka/broker';
-import {
-  TOPIC_ORDER_CREATED,
-  createSampleOrder,
-  parseEvent,
-  type OrderCreated,
-} from '@typekafka/domain';
+import { TOPIC_ORDER_CREATED, parseEvent, type OrderCreated } from '@typekafka/domain';
+import { createSampleOrder } from '@typekafka/domain/testing';
 
 export interface RoundtripResult {
   produced: OrderCreated;
@@ -32,7 +28,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       },
       (error: unknown) => {
         clearTimeout(timer);
-        reject(error);
+        reject(error instanceof Error ? error : new Error('consume timed out'));
       },
     );
   });

@@ -82,7 +82,17 @@ export async function startMetricsServer(
   credentials?: string,
   probes?: MetricsServerProbes,
 ): Promise<{ port: number; close(): Promise<void> }> {
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => {
+    void handleMetricsRequest(req, res, registry, credentials, probes);
+  });
+
+  async function handleMetricsRequest(
+    req: import('node:http').IncomingMessage,
+    res: import('node:http').ServerResponse,
+    registry: Registry,
+    credentials?: string,
+    probes?: MetricsServerProbes,
+  ): Promise<void> {
     applySecurityHeaders(res);
     const url = new URL(req.url ?? '/', 'http://localhost');
 
@@ -125,7 +135,7 @@ export async function startMetricsServer(
       res.setHeader('Content-Type', 'text/plain');
       res.end('Internal Server Error');
     }
-  });
+  }
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -147,16 +157,18 @@ export async function startMetricsServer(
 }
 
 export function metricsMiddleware(registry: Registry): RequestHandler {
-  return async (_req, res) => {
-    try {
-      const body = await registry.metrics();
-      res.statusCode = 200;
-      res.setHeader('Content-Type', registry.contentType);
-      res.end(body);
-    } catch {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'text/plain');
-      res.end('Internal Server Error');
-    }
+  return (_req, res) => {
+    void (async () => {
+      try {
+        const body = await registry.metrics();
+        res.statusCode = 200;
+        res.setHeader('Content-Type', registry.contentType);
+        res.end(body);
+      } catch {
+        res.statusCode = 500;
+        res.setHeader('Content-Type', 'text/plain');
+        res.end('Internal Server Error');
+      }
+    })();
   };
 }

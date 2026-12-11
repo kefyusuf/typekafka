@@ -414,7 +414,7 @@ describe('OutboxRelay', () => {
           }
           return { topic, partition: 0, offset: String(produced.length) };
         },
-      } as IMessageBroker;
+      } as unknown as IMessageBroker;
 
       const relay = new OutboxRelay({
         broker,
@@ -523,7 +523,7 @@ describe('OutboxRelay', () => {
         produced.push(value);
         return { topic, partition: 0, offset: String(produced.length) };
       },
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const originalMark = store.markPublished.bind(store);
     let markFails = true;
@@ -564,7 +564,7 @@ describe('OutboxRelay', () => {
     };
     const broker = {
       beginTransaction: async () => tx,
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -594,7 +594,7 @@ describe('OutboxRelay', () => {
     };
     const broker = {
       beginTransaction: async () => tx,
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const originalMark = store.markPublished.bind(store);
     let markFails = true;
@@ -629,7 +629,7 @@ describe('OutboxRelay', () => {
         producedTopics.push(topic);
         return { topic, partition: 0, offset: '1' };
       },
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -668,7 +668,7 @@ describe('OutboxRelay', () => {
         commit: async () => {},
         abort: async () => { aborts++; },
       }),
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -686,6 +686,42 @@ describe('OutboxRelay', () => {
     expect(aborts).toBe(2);
     expect(store.peekFailed().map((r) => r.topic)).toEqual(['bad.topic']);
     expect(store.countPending()).toBe(0);
+  });
+
+  it('validation boundary: invalid stored payloads are quarantined, never published', async () => {
+    const store = memoryStore();
+    store.insertPending({ topic: 'orders.created', payload: { schema: 'invalid', n: 1 } });
+    store.insertPending({ topic: 'orders.created', payload: { schema: 'valid', n: 2 } });
+
+    const produced: unknown[] = [];
+    const broker = {
+      produce: async (topic: string, value: unknown): Promise<ProduceResult> => {
+        produced.push(value);
+        return { topic, partition: 0, offset: '1' };
+      },
+    } as unknown as IMessageBroker;
+
+    const relay = new OutboxRelay({
+      broker,
+      store,
+      logger,
+      transactional: false,
+      maxPublishAttempts: 2,
+      publishRetryBaseDelayMs: 0,
+      validateEvent: (_topic, payload) => {
+        const schema = (payload as { schema?: string }).schema;
+        if (schema !== 'valid') throw new Error(`invalid stored payload (schema=${schema})`);
+      },
+    });
+
+    expect(await relay.runOnce()).toBe(1); // good row flows
+    expect(await relay.runOnce()).toBe(0); // bad row attempt 2 -> quarantine
+    expect(produced).toEqual([{ schema: 'valid', n: 2 }]); // bad never published
+    expect(store.countPending()).toBe(0);
+    const failed = store.peekFailed();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.attempts).toBe(2);
+    expect(failed[0]!.lastError).toContain('invalid stored payload');
   });
 });
 
@@ -782,7 +818,7 @@ describe('OutboxStore durability settings', () => {
       commit: async () => {},
       abort: async () => {},
     };
-    const broker = { beginTransaction: async () => tx } as IMessageBroker;
+    const broker = { beginTransaction: async () => tx } as unknown as IMessageBroker;
     const relay = new OutboxRelay({ broker, store, logger });
     expect(await relay.runOnce()).toBe(1);
     expect(seenHeaders).toEqual([{ traceparent, tracestate: 'vendor=value' }]);

@@ -123,7 +123,7 @@ function isFatalTxError(error: unknown): boolean {
       : String(error);
   const code =
     typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code: unknown }).code)
+      ? String(error.code)
       : '';
   const haystack = `${code} ${message}`;
   return FATAL_TX_HINTS.some((hint) => haystack.includes(hint));

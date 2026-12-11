@@ -63,6 +63,23 @@ export class OrderStore {
   }
 
   createOrderWithOutbox(order: OrderCreated, payment: PaymentCompleted, outbox: OutboxStore): void {
+    // Same-connection invariant, checked (not just documented): atomicity
+    // across orders/outbox/customer_states exists only when both stores
+    // share ONE DatabaseSync connection and its transaction. A different
+    // connection must never be presented as atomic — fail before BEGIN so
+    // nothing is half-written anywhere.
+    if (outbox.database !== this.db) {
+      throw new Error(
+        'OutboxStore must share the same DatabaseSync connection as OrderStore: ' +
+          'domain + outbox atomicity requires a single connection/transaction. ' +
+          'Construct both stores over one DatabaseSync instance.',
+      );
+    }
+    if (this.db.isTransaction) {
+      throw new Error(
+        'createOrderWithOutbox must not be called inside an existing transaction on this connection',
+      );
+    }
     this.db.exec('BEGIN');
     try {
       this.insertStmt.run(
