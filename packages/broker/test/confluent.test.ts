@@ -802,6 +802,134 @@ describe('ConfluentKafkaAdapter', () => {
       await broker.disconnect();
     });
 
+    it('serializes concurrent beginTransaction calls (single active transaction)', async () => {
+      const mkTx = () => ({
+        send: vi.fn().mockResolvedValue([
+          { topicName: 'orders.created', partition: 0, baseOffset: '0' },
+        ]),
+        commit: vi.fn().mockResolvedValue(undefined),
+        abort: vi.fn().mockResolvedValue(undefined),
+      });
+      const tx1 = mkTx();
+      const tx2 = mkTx();
+      const producer = fakeProducer({
+        transaction: vi.fn().mockResolvedValueOnce(tx1).mockResolvedValueOnce(tx2),
+      });
+      mocks.producerCreate.mockReturnValue(producer);
+
+      const broker = makeBroker();
+      await broker.connect();
+
+      const firstPromise = broker.beginTransaction();
+      const secondPromise = broker.beginTransaction();
+      const first = await firstPromise;
+      await new Promise((r) => setTimeout(r, 10));
+      // The second begin must wait for the first transaction to settle.
+      expect(producer.transaction).toHaveBeenCalledTimes(1);
+
+      await first.commit();
+      const second = await secondPromise;
+      expect(producer.transaction).toHaveBeenCalledTimes(2);
+      await second.abort();
+
+      await broker.disconnect();
+    });
+
+    it('auto-aborts a transaction that exceeds timeoutMs and frees the slot', async () => {
+      const mkTx = () => ({
+        send: vi.fn().mockResolvedValue([
+          { topicName: 'orders.created', partition: 0, baseOffset: '0' },
+        ]),
+        commit: vi.fn().mockResolvedValue(undefined),
+        abort: vi.fn().mockResolvedValue(undefined),
+      });
+      const tx1 = mkTx();
+      const tx2 = mkTx();
+      const producer = fakeProducer({
+        transaction: vi.fn().mockResolvedValueOnce(tx1).mockResolvedValueOnce(tx2),
+      });
+      mocks.producerCreate.mockReturnValue(producer);
+
+      const broker = makeBroker();
+      await broker.connect();
+
+      const transaction = await broker.beginTransaction({ timeoutMs: 20 });
+      await transaction.produce('orders.created', { orderId: 'ORD-1' });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(tx1.abort).toHaveBeenCalledTimes(1);
+      expect(tx1.commit).not.toHaveBeenCalled();
+
+      // Slot freed by the timeout abort: a new transaction can begin.
+      const next = await broker.beginTransaction();
+      await next.abort();
+      expect(tx2.abort).toHaveBeenCalledTimes(1);
+
+      await broker.disconnect();
+    });
+
+    it('recreates the transactional producer after a fatal fencing error', async () => {
+      const fencedTx = {
+        send: vi.fn().mockRejectedValue(new Error('ProducerFenced: transactional.id=fenced')),
+        commit: vi.fn().mockResolvedValue(undefined),
+        abort: vi.fn().mockResolvedValue(undefined),
+      };
+      const fencedProducer = fakeProducer({
+        transaction: vi.fn().mockResolvedValue(fencedTx),
+      });
+      const healthyTx = {
+        send: vi
+          .fn()
+          .mockResolvedValue([{ topicName: 'orders.created', partition: 0, baseOffset: '9' }]),
+        commit: vi.fn().mockResolvedValue(undefined),
+        abort: vi.fn().mockResolvedValue(undefined),
+      };
+      const healthyProducer = fakeProducer({
+        transaction: vi.fn().mockResolvedValue(healthyTx),
+      });
+      mocks.producerCreate
+        .mockReturnValueOnce(fencedProducer)
+        .mockReturnValueOnce(healthyProducer);
+
+      const broker = makeBroker();
+      await broker.connect();
+
+      const transaction = await broker.beginTransaction();
+      await expect(transaction.produce('orders.created', { orderId: 'ORD-1' })).rejects.toThrow(
+        /transaction produce/,
+      );
+      await transaction.abort();
+      expect(fencedProducer.disconnect).toHaveBeenCalled();
+
+      // The fenced producer was dropped: the next transaction builds a new one.
+      const recovered = await broker.beginTransaction();
+      const result = await recovered.produce('orders.created', { orderId: 'ORD-2' });
+      await recovered.commit();
+      expect(result.offset).toBe('9');
+      expect(mocks.producerCreate).toHaveBeenCalledTimes(2);
+
+      await broker.disconnect();
+    });
+
+    it('wraps commit failures in a BrokerError', async () => {
+      const tx = {
+        send: vi
+          .fn()
+          .mockResolvedValue([{ topicName: 'orders.created', partition: 0, baseOffset: '0' }]),
+        commit: vi.fn().mockRejectedValue(new Error('commit boom')),
+        abort: vi.fn().mockResolvedValue(undefined),
+      };
+      const producer = fakeProducer({ transaction: vi.fn().mockResolvedValue(tx) });
+      mocks.producerCreate.mockReturnValue(producer);
+
+      const broker = makeBroker();
+      await broker.connect();
+
+      const transaction = await broker.beginTransaction();
+      await expect(transaction.commit()).rejects.toThrow(/transaction commit failed/);
+
+      await broker.disconnect();
+    });
+
     it('surfaces a transaction produce failure and does not commit', async () => {
       const tx = {
         send: vi.fn().mockRejectedValue(new Error('broker down')),

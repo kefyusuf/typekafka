@@ -185,12 +185,17 @@ on a broker round-trip.
 
 An `OutboxRelay` (`packages/infra/src/outbox.ts`) polls the `outbox` table and publishes each batch
 inside a broker transaction (`beginTransaction()`, Phase 1 transactions): every message in the batch
-commits or aborts together. Rows are marked published only **after** the commit; the relay also defers
-in-process published-ID bookkeeping until a transaction commits successfully, so
-aborted batches remain eligible for the next poll. A crash between Kafka commit
+commits or aborts together. Rows are marked published only **after** the commit, and `tx.abort()` is
+never called on an already-committed transaction; marking and `onPublished` hooks run post-commit in
+their own guarded blocks, so a transient SQLite failure (e.g. `SQLITE_BUSY`) leaves the rows pending
+for the next poll instead of stalling the relay. A crash between Kafka commit
 and the SQLite marker can re-publish a row, so delivery is **at-least-once** and consumers must be
 idempotent (the notification handler is). The confluent consumer is pinned to
 `isolation.level = read_committed`, so messages from aborted transactions are never delivered.
+Publish-stage poison rows (oversized, unauthorized, schema failures) are charged per-row attempt
+counts with exponential backoff and quarantined into the failed table after `maxPublishAttempts`
+(default 5) so they cannot block healthy rows; the W3C trace context captured at insert time is
+propagated as Kafka headers on publish.
 When the relay is explicitly configured with `transactional: false`, each acknowledged send is marked published in SQLite and passed to `onPublished` before the next send, so a later batch failure leaves only unsent or unacknowledged rows pending.
 
 `node:sqlite` is experimental in Node 22 and logs an `ExperimentalWarning`; it needs no flag on

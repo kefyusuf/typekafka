@@ -21,6 +21,7 @@
   "dependencies": {
     "@typekafka/broker": "*",
     "@typekafka/domain": "*",
+    "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
     "@opentelemetry/resources": "^3.1.2",
     "@opentelemetry/sdk-node": "^0.302.0",

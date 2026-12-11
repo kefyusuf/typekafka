@@ -34,7 +34,9 @@ describe('OutboxRelay transactional failure recovery', () => {
           };
         },
       } as IMessageBroker;
-      const relay = new OutboxRelay({ broker, store, logger });
+      // Zero backoff: immediate next-poll retry is the behavior under test;
+      // the culprit row is still the only one charged with the failed attempt.
+      const relay = new OutboxRelay({ broker, store, logger, publishRetryBaseDelayMs: 0 });
 
       expect(await relay.runOnce()).toBe(0);
       expect(store.countPending()).toBe(2);
