@@ -85,7 +85,21 @@ export function createWebServer(options: WebServerOptions): WebServer {
   app.use(createBasicAuthMiddleware(httpBasicAuth));
 
   if (staticDir) {
-    app.use(express.static(staticDir));
+    app.use(
+      express.static(staticDir, {
+        setHeaders(res, filePath) {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.endsWith('index.html')) {
+            // The entry document must revalidate so new deployments are
+            // picked up immediately...
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.includes('/assets/')) {
+            // ...while Vite-hashed assets are immutable by content hash.
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      }),
+    );
   }
 
   // Explicit small JSON body limit for the API surface (413 beyond it).
@@ -138,12 +152,23 @@ export function createWebServer(options: WebServerOptions): WebServer {
   });
 
   app.get('/api/events', (req, res) => {
+    // Bounded hub: refuse new SSE clients at capacity with 503 BEFORE
+    // committing to SSE headers, instead of growing FD/memory unbounded.
+    const lastEventIdHeader = req.headers['last-event-id'];
+    const lastEventId = Array.isArray(lastEventIdHeader)
+      ? lastEventIdHeader[0]
+      : lastEventIdHeader;
+    if (!hub.add(res, lastEventId)) {
+      res.status(503).json({ error: 'too many SSE clients' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    // Disable proxy buffering (nginx) so frames flush immediately.
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
     res.write('retry: 2000\n\n');
-    hub.add(res);
     req.on('close', () => hub.remove(res));
   });
 
