@@ -19,7 +19,10 @@ const noopTracing: Tracing = {
  * when the path does not already end with it.
  */
 export function normalizeOtlpTracesUrl(endpoint: string): string {
-  const trimmed = endpoint.trim().replace(/\/+$/, '');
+  // Strip trailing slashes without a regex (CodeQL js/polynomial-redos:
+  // input is operator-controlled env config).
+  let trimmed = endpoint.trim();
+  while (trimmed.endsWith('/')) trimmed = trimmed.slice(0, -1);
   return trimmed.endsWith('/v1/traces') ? trimmed : `${trimmed}/v1/traces`;
 }
 
