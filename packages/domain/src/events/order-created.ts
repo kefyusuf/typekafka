@@ -1,9 +1,12 @@
 import { z } from 'zod';
+import { INT32_MAX, MAX_MONEY_CENTS } from '../constants.js';
 
 export const OrderItemSchema = z.object({
   sku: z.string().min(1),
-  quantity: z.number().int().positive(),
-  priceCents: z.number().int().nonnegative(),
+  // Avro `int` (int32) ∩ positive: 1 .. 2^31-1 (see constants.ts domain doc).
+  quantity: z.number().int().positive().max(INT32_MAX),
+  // Avro `long` ∩ JS safe integer.
+  priceCents: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
 });
 
 /**
@@ -26,12 +29,17 @@ export const OrderCreatedSchema = z
     currency: z.literal('USD').default('USD'),
     schemaVersion: z.literal(1).default(1),
     items: z.array(OrderItemSchema).min(1),
-    totalCents: z.number().int().nonnegative(),
+    totalCents: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
   })
   .refine(
+    // BigInt comparison: exact even when the products/sum would exceed
+    // the JS safe-integer range as floats.
     (order) =>
-      order.totalCents ===
-      order.items.reduce((sum, item) => sum + item.quantity * item.priceCents, 0),
+      BigInt(order.totalCents) ===
+      order.items.reduce(
+        (sum, item) => sum + BigInt(item.quantity) * BigInt(item.priceCents),
+        0n,
+      ),
     {
       message: 'totalCents must equal sum(quantity * priceCents) across items',
       path: ['totalCents'],

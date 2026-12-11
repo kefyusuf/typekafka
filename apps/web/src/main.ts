@@ -3,7 +3,13 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createBroker } from '@typekafka/broker';
-import { CUSTOMER_TOPIC, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED } from '@typekafka/domain';
+import {
+  CUSTOMER_TOPIC,
+  TOPIC_ORDER_CREATED,
+  TOPIC_PAYMENT_COMPLETED,
+  eventSchemas,
+  type EventTopic,
+} from '@typekafka/domain';
 import { TELEMETRY_TOPIC } from '@typekafka/domain/telemetry';
 import {
   buildBrokerConfig,
@@ -63,6 +69,14 @@ async function main(): Promise<void> {
     store: outboxStore,
     logger,
     onPublished: makeProducedHook(telemetry, metrics),
+    // One validation boundary (#61): stored outbox payloads are re-validated
+    // against the domain schemas at publish time — the same parse the typed
+    // publisher performs — so invalid stored events dead-end in quarantine
+    // (via relay failure accounting) instead of reaching the broker.
+    validateEvent: (topic, payload) => {
+      const schema = eventSchemas[topic as EventTopic];
+      if (schema) schema.parse(payload);
+    },
   });
 
   const server = createWebServer({

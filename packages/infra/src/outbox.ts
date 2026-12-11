@@ -309,6 +309,17 @@ export interface OutboxRelayOptions {
    * retention window so the table does not grow without bound.
    */
   publishedRetentionMs?: number;
+  /**
+   * Optional ingress validation boundary for stored payloads: invoked with
+   * (topic, payload) before every publish; THROWING marks the row as a
+   * publish failure (backoff → quarantine) and nothing invalid is ever
+   * published. Wire apps pass the domain schema registry here
+   * (`parseEvent` via `eventSchemas`) so the outbox replay path enforces
+   * the same contract as the typed publisher — stored payloads are not
+   * trusted just because they were once written. Direct `broker.produce`
+   * calls remain the intentionally untyped escape hatch.
+   */
+  validateEvent?: (topic: string, payload: unknown) => unknown;
   onPublished?: (published: { row: OutboxRow; result: ProduceResult }) => void | Promise<void>;
 }
 
@@ -348,6 +359,7 @@ export class OutboxRelay {
   private readonly publishRetryBaseDelayMs: number;
   private readonly publishRetryMaxDelayMs: number;
   private readonly publishedRetentionMs?: number;
+  private readonly validateEvent?: (topic: string, payload: unknown) => unknown;
   private readonly onPublished?: (
     published: { row: OutboxRow; result: ProduceResult },
   ) => void | Promise<void>;
@@ -363,7 +375,13 @@ export class OutboxRelay {
     this.publishRetryBaseDelayMs = options.publishRetryBaseDelayMs ?? 1000;
     this.publishRetryMaxDelayMs = options.publishRetryMaxDelayMs ?? 60_000;
     this.publishedRetentionMs = options.publishedRetentionMs;
+    this.validateEvent = options.validateEvent;
     this.onPublished = options.onPublished;
+  }
+
+  /** Run the ingress validation boundary for one row (no-op when unset). */
+  private validate(row: OutboxRow): void {
+    this.validateEvent?.(row.topic, row.payload);
   }
 
   private retryDelayFor(row: OutboxRow): number {
@@ -422,6 +440,7 @@ export class OutboxRelay {
       for (const row of rows) {
         let result: ProduceResult;
         try {
+          this.validate(row);
           result = await tx.produce(row.topic, row.payload, {
             key: row.key,
             headers: this.headersFor(row),
@@ -466,6 +485,7 @@ export class OutboxRelay {
     for (const row of rows) {
       let result: ProduceResult;
       try {
+        this.validate(row);
         result = await this.broker.produce(row.topic, row.payload, {
           key: row.key,
           headers: this.headersFor(row),
