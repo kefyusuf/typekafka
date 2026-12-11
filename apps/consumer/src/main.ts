@@ -179,7 +179,7 @@ async function main(): Promise<void> {
             if (payload.type === 'payment.completed') {
               return paymentHandler(payload, meta);
             }
-            return notificationHandler(payload as OrderCreated);
+            return notificationHandler(payload);
           },
           attempts: 2,
           baseDelayMs: 50,

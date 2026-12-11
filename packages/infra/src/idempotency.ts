@@ -79,30 +79,32 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
           break;
         }
       }
-      victim ??= this.entries.keys().next().value as string | undefined;
+      victim ??= this.entries.keys().next().value;
       if (victim === undefined) return;
       this.entries.delete(victim);
     }
   }
 
-  async tryAcquire(key: string): Promise<boolean> {
+  tryAcquire(key: string): Promise<boolean> {
     this.pruneExpired(key);
-    if (this.entries.has(key)) return false;
+    if (this.entries.has(key)) return Promise.resolve(false);
     this.entries.set(key, { state: 'in-flight', updatedAt: this.now() });
     this.evictOverflow();
-    return true;
+    return Promise.resolve(true);
   }
 
-  async complete(key: string): Promise<void> {
+  complete(key: string): Promise<void> {
     // Delete-then-set refreshes recency so freshly completed keys are not
     // the first eviction candidates.
     this.entries.delete(key);
     this.entries.set(key, { state: 'completed', updatedAt: this.now() });
     this.evictOverflow();
+    return Promise.resolve();
   }
 
-  async release(key: string): Promise<void> {
+  release(key: string): Promise<void> {
     this.entries.delete(key);
+    return Promise.resolve();
   }
 }
 

@@ -41,12 +41,24 @@ function sanitizeStack(error: unknown): string | undefined {
   return error.stack.slice(0, 4000);
 }
 
+function describeUnknown(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  switch (typeof value) {
+    case 'string':
+    case 'number':
+    case 'boolean':
+    case 'bigint':
+      return String(value);
+    default:
+      return Object.prototype.toString.call(value);
+  }
+}
+
 function sanitizeCause(error: unknown): string | undefined {
   if (!(error instanceof Error)) return undefined;
   const cause = (error as { cause?: unknown }).cause;
   if (cause === undefined || cause === null) return undefined;
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return message.slice(0, 1000);
+  return describeUnknown(cause).slice(0, 1000);
 }
 
 /**
@@ -65,7 +77,7 @@ export function toDlqSafeOriginal(value: unknown): unknown {
     return { __raw: 'base64', data: value.toString('base64') };
   }
   try {
-    if (JSON.stringify(value) === undefined) return String(value);
+    if (JSON.stringify(value) === undefined) return describeUnknown(value);
   } catch {
     return `[unserializable payload: ${Object.prototype.toString.call(value)}]`;
   }

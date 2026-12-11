@@ -18,14 +18,14 @@ function contrastRatio(a: string, b: string): number {
 
 describe('WCAG 2.1 AA badge contrast', () => {
   it('every EventLog badge colour passes >= 4.5:1 with white text', () => {
-    for (const [type, color] of Object.entries(TYPE_COLORS)) {
+    for (const [type, color] of Object.entries(TYPE_COLORS) as Array<[string, string]>) {
       const ratio = contrastRatio(color, '#ffffff');
       expect(ratio, `${type} ${color} ratio ${ratio.toFixed(2)}`).toBeGreaterThanOrEqual(4.5);
     }
   });
 
   it('every FlowDiagram accent passes >= 4.5:1 as text on white', () => {
-    for (const [stage, color] of Object.entries(FLOW_ACCENTS)) {
+    for (const [stage, color] of Object.entries(FLOW_ACCENTS) as Array<[string, string]>) {
       const ratio = contrastRatio(color, '#ffffff');
       expect(ratio, `${stage} ${color} ratio ${ratio.toFixed(2)}`).toBeGreaterThanOrEqual(4.5);
     }

@@ -77,7 +77,7 @@ async function main(): Promise<void> {
     httpBasicAuth: config.httpBasicAuth,
   });
 
-  const { close } = await server.start(config.webPort);
+  const started = await server.start(config.webPort);
   logger.info({ port: config.webPort }, 'web UI listening');
 
   // LIFO registration: HTTP close (incl. relay/consumer drain inside
@@ -87,7 +87,7 @@ async function main(): Promise<void> {
       { name: 'tracing', shutdown: () => tracing.shutdown() },
       { name: 'outbox-db', shutdown: () => db.close() },
       { name: 'broker', shutdown: () => broker.disconnect() },
-      { name: 'web-server', shutdown: () => close() },
+      { name: 'web-server', shutdown: () => started.close() },
     ],
     { logger },
   );

@@ -104,7 +104,7 @@ function boxStyle(state: StageState, accent: string): React.CSSProperties {
     display: 'flex',
     alignItems: 'center',
     gap: 8,
-  } as React.CSSProperties;
+  };
 }
 
 function edgeStyle(state: StageState, accent: string): React.CSSProperties {

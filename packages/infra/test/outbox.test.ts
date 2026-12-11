@@ -414,7 +414,7 @@ describe('OutboxRelay', () => {
           }
           return { topic, partition: 0, offset: String(produced.length) };
         },
-      } as IMessageBroker;
+      } as unknown as IMessageBroker;
 
       const relay = new OutboxRelay({
         broker,
@@ -523,7 +523,7 @@ describe('OutboxRelay', () => {
         produced.push(value);
         return { topic, partition: 0, offset: String(produced.length) };
       },
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const originalMark = store.markPublished.bind(store);
     let markFails = true;
@@ -564,7 +564,7 @@ describe('OutboxRelay', () => {
     };
     const broker = {
       beginTransaction: async () => tx,
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -594,7 +594,7 @@ describe('OutboxRelay', () => {
     };
     const broker = {
       beginTransaction: async () => tx,
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const originalMark = store.markPublished.bind(store);
     let markFails = true;
@@ -629,7 +629,7 @@ describe('OutboxRelay', () => {
         producedTopics.push(topic);
         return { topic, partition: 0, offset: '1' };
       },
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -668,7 +668,7 @@ describe('OutboxRelay', () => {
         commit: async () => {},
         abort: async () => { aborts++; },
       }),
-    } as IMessageBroker;
+    } as unknown as IMessageBroker;
 
     const relay = new OutboxRelay({
       broker,
@@ -782,7 +782,7 @@ describe('OutboxStore durability settings', () => {
       commit: async () => {},
       abort: async () => {},
     };
-    const broker = { beginTransaction: async () => tx } as IMessageBroker;
+    const broker = { beginTransaction: async () => tx } as unknown as IMessageBroker;
     const relay = new OutboxRelay({ broker, store, logger });
     expect(await relay.runOnce()).toBe(1);
     expect(seenHeaders).toEqual([{ traceparent, tracestate: 'vendor=value' }]);

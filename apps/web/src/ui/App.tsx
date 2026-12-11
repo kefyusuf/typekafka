@@ -98,7 +98,7 @@ export function App() {
     };
     source.onmessage = (event) => {
       try {
-        const parsed = TelemetryEventSchema.safeParse(JSON.parse(event.data));
+        const parsed = TelemetryEventSchema.safeParse(JSON.parse(event.data as string));
         if (!parsed.success) return; // drop malformed frames, keep listening
         const telemetry = parsed.data;
         setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), telemetry]);

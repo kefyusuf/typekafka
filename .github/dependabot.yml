@@ -24,6 +24,11 @@ updates:
       # node:22-alpine images); major bumps arrive only with a runtime bump.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # tar is pinned to the latest 7.x: tar 8 breaks @mapbox/node-pre-gyp@2
+      # extraction (verified in Docker). Revisit when node-pre-gyp or
+      # kafka-javascript supports tar 8 (see scripts/audit-gate.mjs).
+      - dependency-name: "tar"
+        update-types: ["version-update:semver-major"]
 
   # The packed-tarball example has its own manifest/lockfile story.
   - package-ecosystem: npm

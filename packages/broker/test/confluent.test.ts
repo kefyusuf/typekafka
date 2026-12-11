@@ -853,12 +853,12 @@ describe('ConfluentKafkaAdapter', () => {
       mocks.adminCreate.mockReturnValue(admin);
       const broker = makeBroker();
 
-      expect(await broker.healthCheck()).toBe(false);
+      expect(await broker.healthCheck!()).toBe(false);
       await broker.connect();
-      expect(await broker.healthCheck()).toBe(true);
+      expect(await broker.healthCheck!()).toBe(true);
 
       admin.listTopics = vi.fn().mockRejectedValue(new Error('broker unreachable'));
-      expect(await broker.healthCheck()).toBe(false);
+      expect(await broker.healthCheck!()).toBe(false);
 
       await broker.disconnect();
     });
