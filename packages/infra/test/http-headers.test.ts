@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Request, Response } from 'express';
-import { securityHeadersMiddleware } from '../src/http-headers.js';
+import {
+  createJsonErrorHandler,
+  securityHeadersMiddleware,
+} from '../src/http-headers.js';
 import { createMetrics, startMetricsServer } from '../src/metrics.js';
 
 function fakeRes() {
@@ -33,6 +36,18 @@ describe('securityHeadersMiddleware', () => {
     expect(res.headers.get('x-frame-options')).toBe('DENY');
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
     expect(nextCalled).toBe(1);
+  });
+
+  it('sets CSP, Permissions-Policy, COOP and CORP hardening headers', () => {
+    const res = fakeRes();
+    securityHeadersMiddleware()({} as Request, res as unknown as Response, () => {});
+
+    const csp = res.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.headers.get('permissions-policy')).toContain('camera=()');
+    expect(res.headers.get('cross-origin-opener-policy')).toBe('same-origin');
+    expect(res.headers.get('cross-origin-resource-policy')).toBe('same-origin');
   });
 
   it('does not overwrite headers already set by an earlier handler', () => {
@@ -71,5 +86,48 @@ describe('startMetricsServer security headers', () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe('createJsonErrorHandler', () => {
+  function fakeJsonRes() {
+    return {
+      statusCode: 0,
+      body: undefined as unknown,
+      headersSent: false,
+      status(code: number) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload: unknown) {
+        this.body = payload;
+        return this;
+      },
+    };
+  }
+
+  const next = () => {};
+
+  it('maps malformed JSON (SyntaxError) to a JSON 400 without stack text', () => {
+    const res = fakeJsonRes();
+    createJsonErrorHandler()(new SyntaxError('Unexpected token'), {} as Request, res as unknown as Response, next);
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({ error: 'Malformed JSON body' });
+  });
+
+  it('maps oversized bodies to 413', () => {
+    const res = fakeJsonRes();
+    const err = Object.assign(new Error('too large'), { type: 'entity.too.large', status: 413 });
+    createJsonErrorHandler()(err, {} as Request, res as unknown as Response, next);
+    expect(res.statusCode).toBe(413);
+    expect(res.body).toEqual({ error: 'Request body too large' });
+  });
+
+  it('maps unknown errors to a generic 500 with no internals leaked', () => {
+    const res = fakeJsonRes();
+    createJsonErrorHandler()(new Error('secret internal detail'), {} as Request, res as unknown as Response, next);
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: 'Internal server error' });
+    expect(JSON.stringify(res.body)).not.toContain('secret internal detail');
   });
 });

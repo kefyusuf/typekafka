@@ -9,8 +9,10 @@ import {
   OVERSIZED_THRESHOLD_CENTS,
   type OrderCreated,
 } from '@typekafka/domain';
+import { z } from 'zod';
 import {
   createBasicAuthMiddleware,
+  createJsonErrorHandler,
   metricsMiddleware,
   securityHeadersMiddleware,
   type AppLogger,
@@ -39,6 +41,25 @@ export interface WebServer {
   start(port: number): Promise<{ port: number; close(): Promise<void> }>;
 }
 
+/**
+ * Bounded request contract for `POST /api/orders`. String fields are trimmed
+ * and length-capped; numeric fields are positive integers with caps that
+ * keep `quantity * unitPriceCents` inside the safe-integer range (also
+ * re-checked explicitly so the invariant does not depend on the caps).
+ */
+const CreateOrderBodySchema = z
+  .object({
+    sku: z.string().trim().min(1).max(64).optional(),
+    quantity: z.number().int().positive().max(1_000_000),
+    unitPriceCents: z.number().int().positive().max(1_000_000_000),
+    customerId: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict()
+  .refine((body) => Number.isSafeInteger(body.quantity * body.unitPriceCents), {
+    message: 'quantity * unitPriceCents exceeds the safe integer range',
+    path: ['quantity'],
+  });
+
 export function createWebServer(options: WebServerOptions): WebServer {
   const { broker, logger, groupId, staticDir, orderStore, outboxStore, relay, registry, httpBasicAuth } =
     options;
@@ -49,51 +70,47 @@ export function createWebServer(options: WebServerOptions): WebServer {
   let nextCustomerSeq = 1000;
 
   const app = express();
-  app.use(express.json());
+  app.disable('x-powered-by');
   app.use(securityHeadersMiddleware());
-  if (staticDir) {
-    app.use(express.static(staticDir));
-  }
 
   // Health probe stays open (no auth) so orchestrators can probe it.
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  // Gate every other route with optional basic-auth. When httpBasicAuth is
-  // unset this is a no-op passthrough, so demos run unchanged.
+  // Gate EVERYTHING else — static UI assets included — with optional
+  // basic-auth. (Previously express.static was mounted before auth, serving
+  // the UI unauthenticated and breaking browser auth prompts for the API.)
+  // When httpBasicAuth is unset this is a no-op passthrough.
   app.use(createBasicAuthMiddleware(httpBasicAuth));
+
+  if (staticDir) {
+    app.use(express.static(staticDir));
+  }
+
+  // Explicit small JSON body limit for the API surface (413 beyond it).
+  app.use(express.json({ limit: '16kb' }));
 
   if (registry) {
     app.get('/metrics', metricsMiddleware(registry));
   }
 
   app.post('/api/orders', async (req, res) => {
-    const body = (req.body ?? {}) as {
-      sku?: unknown;
-      quantity?: unknown;
-      unitPriceCents?: unknown;
-      customerId?: unknown;
-    };
-    const isPositiveInt = (v: unknown): v is number =>
-      typeof v === 'number' && Number.isInteger(v) && v > 0;
-
-    // Reject input that would produce a schema-invalid OrderCreated
-    // (quantity <= 0 / non-integers / missing numeric fields).
-    if (!isPositiveInt(body.quantity) || !isPositiveInt(body.unitPriceCents)) {
+    const parsed = CreateOrderBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      const fields = parsed.error.issues.map((i) => i.path.join('.') || 'body').join(', ');
       res.status(400).json({
-        error: 'quantity and unitPriceCents must be positive integers',
+        error: `Invalid order input: ${fields} (quantity and unitPriceCents must be positive integers within safe bounds)`,
+        issues: parsed.error.issues.map((i) => ({
+          path: i.path.join('.'),
+          message: i.message,
+        })),
       });
       return;
     }
-
-    const sku = typeof body.sku === 'string' && body.sku ? body.sku : 'TSHIRT-BLACK';
-    const quantity = body.quantity;
-    const unitPriceCents = body.unitPriceCents;
-    const customerId =
-      typeof body.customerId === 'string' && body.customerId
-        ? body.customerId
-        : `CUST-${nextCustomerSeq++}`;
+    const { quantity, unitPriceCents } = parsed.data;
+    const sku = parsed.data.sku ?? 'TSHIRT-BLACK';
+    const customerId = parsed.data.customerId ?? `CUST-${nextCustomerSeq++}`;
 
     const order: OrderCreated = {
       type: 'order.created',
@@ -129,6 +146,9 @@ export function createWebServer(options: WebServerOptions): WebServer {
     hub.add(res);
     req.on('close', () => hub.remove(res));
   });
+
+  // Structured JSON errors for malformed/oversized bodies and failures.
+  app.use(createJsonErrorHandler(logger));
 
   const server = createServer(app);
   let consumer: Disposer | null = null;

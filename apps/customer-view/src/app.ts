@@ -4,6 +4,7 @@ import type { IMessageBroker } from '@typekafka/broker';
 import { CUSTOMER_TOPIC } from '@typekafka/domain';
 import {
   createBasicAuthMiddleware,
+  createJsonErrorHandler,
   metricsMiddleware,
   securityHeadersMiddleware,
   type AppLogger,
@@ -25,13 +26,17 @@ export interface CustomerViewServer {
   start(port: number): Promise<{ port: number; close(): Promise<void> }>;
 }
 
+const MAX_PAGE_LIMIT = 1000;
+
 export function createCustomerViewServer(
   options: CustomerViewServerOptions,
 ): CustomerViewServer {
-  const { broker, store, registry, httpBasicAuth } = options;
+  const { broker, logger, store, registry, httpBasicAuth } = options;
 
   const app = express();
-  app.use(express.json());
+  app.disable('x-powered-by');
+  // No body parser: this API reads no request bodies (GET/DELETE only), so
+  // express.json() was dead weight.
   app.use(securityHeadersMiddleware());
 
   // Health probe stays open (no auth) so orchestrators can probe it.
@@ -47,8 +52,24 @@ export function createCustomerViewServer(
     app.get('/metrics', metricsMiddleware(registry));
   }
 
-  app.get('/customers', (_req, res) => {
-    res.json(store.list());
+  app.get('/customers', (req, res) => {
+    const limitParam = req.query['limit'];
+    const cursorParam = req.query['cursor'];
+    // Unpaginated form keeps the historical bare-array contract.
+    if (limitParam === undefined && cursorParam === undefined) {
+      res.json(store.list());
+      return;
+    }
+    const limit = limitParam === undefined ? 100 : Number(limitParam);
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_LIMIT) {
+      res.status(400).json({
+        error: `limit must be an integer between 1 and ${MAX_PAGE_LIMIT}`,
+      });
+      return;
+    }
+    const cursor = typeof cursorParam === 'string' && cursorParam ? cursorParam : undefined;
+    const page = store.listPage({ limit, cursor });
+    res.json({ customers: page.customers, nextCursor: page.nextCursor });
   });
 
   app.get('/customers/:id', (req, res) => {
@@ -67,10 +88,21 @@ export function createCustomerViewServer(
       res.status(404).json({ error: 'Customer not found' });
       return;
     }
-    await broker.produce<string | null>(CUSTOMER_TOPIC, null, { key: customerId });
+    try {
+      await broker.produce<string | null>(CUSTOMER_TOPIC, null, { key: customerId });
+    } catch (error) {
+      // The tombstone did not land: keep the read model intact and surface a
+      // structured 500 instead of an unhandled rejection / HTML error page.
+      logger.error({ err: error, customerId }, 'failed to publish customer tombstone');
+      res.status(500).json({ error: 'Failed to delete customer' });
+      return;
+    }
     store.delete(customerId);
     res.status(204).end();
   });
+
+  // Structured JSON errors for anything that still escapes a handler.
+  app.use(createJsonErrorHandler(logger));
 
   const server = createServer(app);
 

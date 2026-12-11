@@ -24,6 +24,28 @@ export class CustomerStore {
     return Array.from(this.customers.values());
   }
 
+  /**
+   * One page of customers in stable customerId order. `cursor` is the last
+   * customerId of the previous page (exclusive); `nextCursor` is null when
+   * the page is the last one.
+   */
+  listPage(options: {
+    limit: number;
+    cursor?: string;
+  }): { customers: CustomerUpdated[]; nextCursor: string | null } {
+    const sorted = Array.from(this.customers.values()).sort((a, b) =>
+      a.customerId < b.customerId ? -1 : a.customerId > b.customerId ? 1 : 0,
+    );
+    const start = options.cursor
+      ? sorted.findIndex((c) => c.customerId > options.cursor!)
+      : 0;
+    const from = start === -1 ? sorted.length : start;
+    const customers = sorted.slice(from, from + options.limit);
+    const last = customers[customers.length - 1];
+    const hasMore = from + customers.length < sorted.length;
+    return { customers, nextCursor: hasMore && last ? last.customerId : null };
+  }
+
   delete(customerId: string): boolean {
     return this.customers.delete(customerId);
   }
