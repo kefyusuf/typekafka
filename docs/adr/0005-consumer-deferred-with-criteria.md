@@ -96,6 +96,16 @@ pinned (see `docs/guides/outbox.md` for the full contract):
   same-connection invariant or single-host file assumption still falls
   under the "write a separate relay" criterion above, now with the
   failure conditions made concrete and testable.
+- **Evidence discipline** (issue #63): feature presence, mocked tests,
+  real-Kafka runs, package installability, and production qualification
+  are recorded separately in `docs/qualification.md` (revision-bound
+  matrix + bounded release/consumer gate with negative controls and a
+  skip≠pass rule). Broker transaction guarantees alone never establish
+  end-to-end exactly-once effects; the revisit questions there
+  (datastore/commit boundary, stable identity, effect+dedupe atomicity,
+  ordering, recovery, tenancy) are the concrete form of this ADR's
+  criteria. Until a real consumer answers them, the deferral stands and
+  the repo remains reference-only.
 
 ## Verification
 
