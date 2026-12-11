@@ -59,8 +59,11 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-[INSERT CONTACT METHOD].
+reported to the community leaders responsible for enforcement via
+GitHub's [private vulnerability reporting](https://github.com/kefyusuf/typekafka/security/advisories/new)
+(Security tab → "Report a vulnerability") or by opening a
+[GitHub Discussion](https://github.com/kefyusuf/typekafka/discussions)
+with a request to contact a maintainer privately.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

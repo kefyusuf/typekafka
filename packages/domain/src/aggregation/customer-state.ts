@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { INT32_MAX } from '../constants.js';
 import type { CustomerUpdated } from '../events/customer-updated.js';
 import type { OrderCreated } from '../events/order-created.js';
 import type { PaymentCompleted } from '../events/payment-completed.js';
@@ -36,13 +37,19 @@ export function applyOrder(
       `customer mismatch: state is for ${state.customerId} but order belongs to ${order.customerId}`,
     );
   }
+  const nextOrderCount = (state?.orderCount ?? 0) + 1;
+  if (nextOrderCount > INT32_MAX) {
+    throw new Error(
+      `orderCount overflow for customer ${order.customerId}: exceeds int32 domain (max ${INT32_MAX})`,
+    );
+  }
   return {
     customerId: order.customerId,
     currency: order.currency,
     // Spend accumulates from payments only (applyPayment); an order just
     // records the order count and the last order timestamp.
     totalSpentCents: state?.totalSpentCents ?? 0,
-    orderCount: (state?.orderCount ?? 0) + 1,
+    orderCount: nextOrderCount,
     lastOrderAt: maxIso(state?.lastOrderAt, order.occurredAt),
     updatedAt: maxIso(state?.updatedAt, order.occurredAt),
   };
@@ -57,9 +64,15 @@ export function applyPayment(
       `customer mismatch: state is for ${state.customerId} but payment belongs to ${payment.customerId}`,
     );
   }
+  const nextTotal = state.totalSpentCents + payment.amountCents;
+  if (!Number.isSafeInteger(nextTotal)) {
+    throw new Error(
+      `totalSpentCents overflow for customer ${state.customerId}: exceeds safe-integer domain`,
+    );
+  }
   return {
     ...state,
-    totalSpentCents: state.totalSpentCents + payment.amountCents,
+    totalSpentCents: nextTotal,
     updatedAt: maxIso(state.updatedAt, payment.occurredAt),
   };
 }
