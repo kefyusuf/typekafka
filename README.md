@@ -183,7 +183,7 @@ database (`node:sqlite`, built into Node 22 — zero native deps, no Alpine/CI b
 transaction**: the order is durable even while Kafka is down, and the HTTP response does not depend
 on a broker round-trip.
 
-An `OutboxRelay` (`packages/infra/src/outbox.ts`) polls the `outbox` table and publishes each batch
+An `OutboxRelay` (`packages/infra/src/outbox.ts`, operating contract in [docs/guides/outbox.md](docs/guides/outbox.md)) polls the `outbox` table and publishes each batch
 inside a broker transaction (`beginTransaction()`, Phase 1 transactions): every message in the batch
 commits or aborts together. Rows are marked published only **after** the commit, and `tx.abort()` is
 never called on an already-committed transaction; marking and `onPublished` hooks run post-commit in

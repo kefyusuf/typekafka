@@ -84,6 +84,17 @@ const OUTBOX_COLUMN_MIGRATIONS: Array<[name: string, definition: string]> = [
  * exponential backoff between attempts (`next_attempt_at`).
  */
 export class OutboxStore {
+  /**
+   * The connection this store writes through. Composition roots that pair
+   * an OutboxStore with domain writes (e.g. OrderStore) MUST verify both
+   * stores share this exact connection — atomicity across domain + outbox
+   * rows exists only within one connection's transaction (see the outbox
+   * operating contract in docs/guides/outbox.md).
+   */
+  get database(): DatabaseSync {
+    return this.db;
+  }
+
   private readonly insertStmt: StatementSync;
   private readonly peekStmt: StatementSync;
   private readonly countStmt: StatementSync;
