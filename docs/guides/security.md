@@ -33,12 +33,17 @@ The base stack is untouched — the primary `kafka` cluster stays plaintext and 
 ## How it fits together
 
 ```
-producer-secured / consumer-secured        security-init (one-shot)
-   apps (BROKER_SASL_* + BROKER_SSL_CA_PATH)   admin creds (admin-client.properties)
-              │  SASL_SSL                            │  SASL_SSL (admin)
-              ▼                                       ▼
-    kafka-secured:9095  ── AclAuthorizer ──►  User:app: ALL on orders/payments/telemetry.* + customers + READ on groups
-        ├── certs: keystore.p12 + ca.pem (security-certs volume)
+security-certs-init (one-shot)             security-init (one-shot)
+  keystore+JAAS → broker-only volume         runtime-generated admin creds
+  ca.pem only → shared volume                  │  SASL_SSL (admin)
+              │                                  ▼
+producer-secured / consumer-secured        User:app: least-privilege on orders./payments./telemetry. + customers + group
+   apps (BROKER_SASL_* + BROKER_SSL_CA_PATH)   User:ui: read-only (kafka-ui)
+              │  SASL_SSL
+              ▼
+    kafka-secured:9095  ── StandardAuthorizer ──►  deny-by-default
+        ├── broker-only volume: keystore.p12, *_creds, kafka_jaas.conf (0600)
+        ├── shared volume: ca.pem ONLY (public)
         └── listeners: SASL_SSL://:9095 (clients) · CONTROLLER://:9093 (internal)
 ```
 
@@ -69,12 +74,12 @@ This mapping lives in `ConfluentKafkaAdapter.buildGlobalConfig` and is covered b
 
 ## Certificates
 
-`kafka-secured`'s entrypoint (`compose/security/kafka-entrypoint.sh`) generates a self-signed server certificate **inside the container**, once per `security-certs` volume lifetime:
+A dedicated one-shot init container (`security-certs-init`, `compose/security/certs-init.sh`) generates the self-signed server certificate **inside a container**, once per volume lifetime, so the long-running broker never starts as root:
 
-- `keystore.p12` — a PKCS12 keystore (alias `server`, CN `kafka-secured`, SAN `DNS:kafka-secured,DNS:localhost,IP:127.0.0.1`) used by the broker.
-- `ca.pem` — the self-signed CA exported from that keystore in PEM form, mounted into the apps at `/certs/ca.pem` as their trust anchor.
+- `keystore.p12` — a PKCS12 keystore (alias `server`, CN `kafka-secured`, SAN `DNS:kafka-secured,DNS:localhost,IP:127.0.0.1`) used by the broker. It lives **only** in the broker-only `security-broker-certs` volume (mode `0600`, owned by `appuser`), mounted exclusively into `kafka-secured` at `/etc/kafka/secrets`. The `*_creds` password files and `kafka_jaas.conf` (which contains every SASL password) live there too; the JAAS file is regenerated on every init run so password rotation via `.env` takes effect on the next `up`.
+- `ca.pem` — the self-signed CA exported from that keystore in PEM form. This is the **only** artifact exported to the shared `security-certs` volume, mounted read-only into the apps at `/certs/ca.pem` as their trust anchor. Client containers can never read the broker private key or passwords.
 
-> **Why `keytool` and not `openssl`?** The original plan called for openssl, but it is **not guaranteed** in the temurin-based `apache/kafka` image. The JRE's `keytool` always is, so the entrypoint uses it instead — the Windows-safe equivalent, and it needs **no host scripts and nothing extra installed** in the image.
+> **Why `keytool` and not `openssl`?** The original plan called for openssl, but it is **not guaranteed** in the temurin-based `apache/kafka` image. The JRE's `keytool` always is, so the init container uses it instead — the Windows-safe equivalent, and it needs **no host scripts and nothing extra installed** in the image.
 
 Clients do **server-auth only**: they trust the broker's certificate via the CA PEM and never present a certificate of their own. Client certificates (`BROKER_SSL_CERT_PATH` + `BROKER_SSL_KEY_PATH`) are supported by the driver but unused here — they are only needed for mutual TLS.
 
@@ -92,21 +97,14 @@ KAFKA_SUPER_USERS: User:admin;User:ANONYMOUS
 - `User:admin` is super, so the init job and admin tooling bypass the ACL table.
 - `User:ANONYMOUS` is also super because the **internal CONTROLLER listener is PLAINTEXT**: in KRaft the controller principal has no SASL identity, so it must be treated as a trusted super user or the cluster's own metadata operations would be denied.
 
-`security-init` (`compose/security/provision-acls.sh`) runs as `admin` and grants the `app` user a whitelist of topic ACLs:
+`security-init` (`compose/security/provision-acls.sh`, wrapped by `compose/security/security-init.sh` which generates the admin client properties from the environment at runtime — no password file is stored in the repo) runs as `admin` and grants least-privilege ACLs:
 
-```bash
-# one --add per business prefix + the literal customers topic, then the group grant
-for topic in orders payments telemetry; do
-  kafka-acls.sh --add --allow-principal User:app --operation All \
-    --topic "$topic" --resource-pattern-type prefixed
-done
-kafka-acls.sh --add --allow-principal User:app --operation All \
-  --topic customers --resource-pattern-type literal
-kafka-acls.sh --add --allow-principal User:app --operation Read --group '*'
-```
-
-- **`All` on `orders`/`payments`/`telemetry` (prefixed) + `customers` (literal)** — the apps create their topics at startup (`orders.created`, `payments.completed`, `orders.retry`, `orders.dlq`, `telemetry.events`, `customers`), so **CREATE** must be allowed (it's part of `--operation All`) or topic auto-creation fails with a `Topic creation errors` authorization error. The prefixes cover every topic the secured demo touches.
-- **`Read` on `'*'` consumer groups** — offset commits go through `__consumer_offsets`, which is governed by the **group** ACL. Without the group READ, the consumer can read messages but fails to commit offsets.
+- **`User:app` on `orders.`/`payments.` (prefixed)** — `Read Write Describe Create`. The apps create their topics at startup (`orders.created`, `payments.completed`, `orders.retry`, `orders.dlq`), so **CREATE** must be allowed or topic creation fails with a `Topic creation errors` authorization error.
+- **`User:app` on `telemetry.` (prefixed)** — `Write Describe Create` (produce-only; the web telemetry reader runs on the plaintext cluster).
+- **`User:app` on `customers` (literal)** — `Read Write Describe Create`.
+- **`User:app` on group `notification-service` (literal)** — `Read`. Offset commits go through `__consumer_offsets`, governed by the **group** ACL; there is deliberately no wildcard group anymore.
+- **`User:app` on transactional-id `typekafka-` (prefixed)** — `Write Describe` (Kafka 3.7's TRANSACTIONAL_ID resource accepts only those; `IdempotentWrite` is not grantable there).
+- **`User:ui` (kafka-ui)** — read-only: `Describe` on the cluster, `Read`+`Describe` on all topics, `Describe` on all groups. It no longer connects as the admin superuser.
 - **Everything else is denied** — `test.deny`, `foo.bar`, or any topic outside the whitelist returns `TOPIC_AUTHORIZATION_FAILED`, because `allow.everyone.if.no.acl.found=false`.
 
 ## Node app configuration
