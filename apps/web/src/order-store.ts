@@ -13,11 +13,20 @@ import {
 } from '@typekafka/domain';
 import type { OutboxStore } from '@typekafka/infra';
 
+/**
+ * Order + outbox persistence.
+ *
+ * Per-customer aggregation state lives in the `customer_states` SQLite
+ * table, updated INSIDE the same transaction as the order row and the
+ * outbox rows. (Previously it was an unbounded in-process Map mutated
+ * before COMMIT: a rollback left it permanently diverged from SQLite, a
+ * restart reset `orderCount` to 1 on the compacted topic, and the map grew
+ * without bound.)
+ */
 export class OrderStore {
   private readonly insertStmt: StatementSync;
-  // Process-local running per-customer aggregation so web-placed orders also
-  // feed the customer-360 read model (mirrors the producer's aggregation).
-  private readonly customerStates = new Map<string, CustomerState>();
+  private readonly selectCustomerStmt: StatementSync;
+  private readonly upsertCustomerStmt: StatementSync;
 
   constructor(private readonly db: DatabaseSync) {
     db.exec(`
@@ -31,10 +40,26 @@ export class OrderStore {
         status TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS customer_states (
+        customer_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL
+      );
     `);
     this.insertStmt = db.prepare(
       'INSERT INTO orders (order_id, event_id, customer_id, total_cents, items, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
+    this.selectCustomerStmt = db.prepare(
+      'SELECT state FROM customer_states WHERE customer_id = ?',
+    );
+    this.upsertCustomerStmt = db.prepare(
+      'INSERT INTO customer_states (customer_id, state) VALUES (?, ?) ON CONFLICT(customer_id) DO UPDATE SET state = excluded.state',
+    );
+  }
+
+  /** Current persisted aggregation state for a customer, if any. */
+  getCustomerState(customerId: string): CustomerState | undefined {
+    const row = this.selectCustomerStmt.get(customerId) as { state: string } | undefined;
+    return row ? (JSON.parse(row.state) as CustomerState) : undefined;
   }
 
   createOrderWithOutbox(order: OrderCreated, payment: PaymentCompleted, outbox: OutboxStore): void {
@@ -56,12 +81,14 @@ export class OrderStore {
         key: order.orderId,
       });
 
-      // Aggregate this order into the per-customer state and publish a
-      // customer.updated event to the compacted customers topic so the
-      // customer-360 read model (customer-view) reflects web-placed orders too.
-      const prev = this.customerStates.get(order.customerId);
+      // Aggregate from the PERSISTED state (read inside this transaction)
+      // and persist the next state in the same transaction, so the order,
+      // the outbox rows and the customer aggregate commit or roll back
+      // together — across failures AND restarts.
+      const prev = this.getCustomerState(order.customerId);
       const nextState = applyPayment(applyOrder(prev, order), payment);
-      this.customerStates.set(order.customerId, nextState);
+      this.upsertCustomerStmt.run(nextState.customerId, JSON.stringify(nextState));
+
       const customerEvent: CustomerUpdated = toCustomerUpdated(nextState);
       outbox.insertPending({
         topic: CUSTOMER_TOPIC,

@@ -263,6 +263,31 @@ describe('InMemoryBrokerAdapter', () => {
     await lax.disconnect();
   });
 
+  it('reports partition end offsets matching produced counts', async () => {
+    const broker = makeBroker();
+    await broker.connect();
+    await broker.createTopics([{ name: 't', numPartitions: 2 }]);
+
+    expect(await broker.fetchPartitionEndOffsets?.('t')).toEqual(
+      new Map([[0, '0'], [1, '0']]),
+    );
+
+    await broker.produce('t', { n: 1 }, { key: 'a' });
+    await broker.produce('t', { n: 2 }, { key: 'a' });
+    await broker.produce('t', { n: 3 }, { key: 'b' });
+
+    const ends = await broker.fetchPartitionEndOffsets?.('t');
+    expect(ends?.get(0)).toBeDefined();
+    const total = [...(ends?.values() ?? [])].reduce((sum, v) => sum + Number(v), 0);
+    expect(total).toBe(3);
+
+    await expect(broker.fetchPartitionEndOffsets?.('nope')).rejects.toBeInstanceOf(
+      BrokerStateError,
+    );
+
+    await broker.disconnect();
+  });
+
   it('healthCheck reflects lifecycle state', async () => {
     const broker = makeBroker();
     expect(await broker.healthCheck?.()).toBe(false);

@@ -302,6 +302,16 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     }
   }
 
+  async fetchPartitionEndOffsets(topic: string): Promise<Map<number, string>> {
+    try {
+      const admin = await this.getAdmin();
+      const offsets = await admin.fetchTopicOffsets(topic);
+      return new Map(offsets.map((entry) => [entry.partition, String(entry.high)]));
+    } catch (error) {
+      throw toBrokerError(`fetchPartitionEndOffsets for "${topic}" failed`, error);
+    }
+  }
+
   async produce<T>(
     topic: string,
     value: T,

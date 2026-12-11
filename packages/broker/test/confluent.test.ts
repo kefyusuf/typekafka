@@ -57,6 +57,7 @@ function fakeAdmin(overrides: Record<string, unknown> = {}) {
     disconnect: vi.fn().mockResolvedValue(undefined),
     createTopics: vi.fn().mockResolvedValue(true),
     listTopics: vi.fn().mockResolvedValue(['a', 'b']),
+    fetchTopicOffsets: vi.fn().mockResolvedValue([]),
     ...overrides,
   };
 }
@@ -704,6 +705,24 @@ describe('ConfluentKafkaAdapter', () => {
 
     const [consumerConfig] = mocks.consumerCreate.mock.calls[0] ?? [];
     expect(consumerConfig).toMatchObject({ kafkaJS: { groupId: 'test-app-consumer' } });
+  });
+
+  it('fetches partition end offsets (high watermarks) via the admin client', async () => {
+    const admin = fakeAdmin({
+      fetchTopicOffsets: vi.fn().mockResolvedValue([
+        { partition: 0, offset: '7', high: '7', low: '0' },
+        { partition: 1, offset: '0', high: '0', low: '0' },
+      ]),
+    });
+    mocks.adminCreate.mockReturnValue(admin);
+    const broker = makeBroker();
+    await broker.connect();
+
+    const ends = await broker.fetchPartitionEndOffsets?.('customers');
+    expect(ends).toEqual(new Map([[0, '7'], [1, '0']]));
+    expect(admin.fetchTopicOffsets).toHaveBeenCalledWith('customers');
+
+    await broker.disconnect();
   });
 
   describe('adapter hardening (#50)', () => {
