@@ -3,12 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  createSampleOrder,
-  createSamplePayment,
-  type OrderCreated,
-  type PaymentCompleted,
-} from '@typekafka/domain';
+import type { OrderCreated, PaymentCompleted } from '@typekafka/domain';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
 import { OutboxStore } from '@typekafka/infra';
 import { OrderStore } from '../src/order-store.js';
 

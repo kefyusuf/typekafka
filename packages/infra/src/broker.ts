@@ -1,4 +1,5 @@
-import { createAvroCodec, type BrokerConfig } from '@typekafka/broker';
+import { type BrokerConfig } from '@typekafka/broker';
+import { createAvroCodec } from '@typekafka/broker/avro';
 import { topicToAvroSchema } from '@typekafka/domain';
 import type { AppConfig } from './config.js';
 

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 
 const PACKAGES = ['packages/broker', 'packages/domain', 'packages/infra'];
 
@@ -12,6 +12,10 @@ if (!npmCli) {
   process.exit(1);
 }
 
+// Clean stale tarballs first so .pack always contains exactly the
+// artifacts from this run (version bumps would otherwise leave orphaned
+// .tgz files that examples might resolve by glob).
+rmSync('.pack', { recursive: true, force: true });
 mkdirSync('.pack', { recursive: true });
 
 for (const pkg of PACKAGES) {

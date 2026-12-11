@@ -1,15 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createBroker, type KafkaMessage } from '@typekafka/broker';
-import {
-  DLQ_TOPIC,
-  TOPIC_ORDER_CREATED,
-  TOPIC_PAYMENT_COMPLETED,
-  createSampleOrder,
-  createSamplePayment,
-  parseEvent,
-  type OrderCreated,
-  type PaymentCompleted,
-} from '@typekafka/domain';
+import { DLQ_TOPIC, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED, parseEvent, type OrderCreated, type PaymentCompleted } from '@typekafka/domain';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
 import {
   createMetrics,
   DlqManager,

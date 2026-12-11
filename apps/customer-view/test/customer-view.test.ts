@@ -15,6 +15,8 @@ const sampleCustomer = (customerId: string): CustomerUpdated => {
     eventId: '00000000-0000-0000-0000-000000000000',
     occurredAt: now,
     customerId,
+    currency: 'USD',
+    schemaVersion: 1,
     totalSpentCents: 1500,
     orderCount: 1,
     lastOrderAt: now,

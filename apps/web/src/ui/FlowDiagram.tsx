@@ -1,5 +1,5 @@
 import type React from 'react';
-import type { TelemetryEventType } from '@typekafka/domain';
+import type { TelemetryEventType } from '@typekafka/domain/telemetry';
 import './flow.css';
 
 interface Props {

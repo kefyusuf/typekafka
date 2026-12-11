@@ -22,8 +22,9 @@ export type { PaymentCompleted } from './payment-completed.js';
 export type { CustomerUpdated } from './customer-updated.js';
 export { CustomerUpdatedSchema } from './customer-updated.js';
 
-export { TELEMETRY_TOPIC, TelemetryEventSchema } from './telemetry.js';
-export type { TelemetryEvent, TelemetryEventType } from './telemetry.js';
+// NOTE: telemetry (TELEMETRY_TOPIC, TelemetryEventSchema) lives behind the
+// `@typekafka/domain/telemetry` subpath — infrastructure/demo concerns are
+// kept out of the core domain barrel.
 
 /** Discriminated union of every event in the system (keyed by `type`). */
 export type EventPayload = OrderCreated | PaymentCompleted | CustomerUpdated;
