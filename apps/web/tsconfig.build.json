@@ -5,6 +5,7 @@
   },
   "exclude": [
     "test",
-    "src/ui"
+    "src/ui",
+    "vite.config.ts"
   ]
 }
