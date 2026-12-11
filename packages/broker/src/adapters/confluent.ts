@@ -14,7 +14,7 @@ import type {
 } from '../types.js';
 import type { BrokerConfig, BrokerLogger } from '../config.js';
 import { JsonCodec, type MessageCodec } from '../codec/index.js';
-import { BrokerError, BrokerStateError } from '../errors.js';
+import { BrokerError, BrokerStateError, brokerErrorMetaFrom } from '../errors.js';
 import { extractParentContext, injectTraceContext, withSpan } from '../trace.js';
 
 const SECURITY_PROTOCOL_PLAIN = 'plaintext';
@@ -41,9 +41,13 @@ interface ConsumerHandle {
   consumer: KafkaJS.Consumer;
 }
 
-/** Kafka stores "committed offset" as the offset of the NEXT message. */
+/**
+ * Kafka stores "committed offset" as the offset of the NEXT message.
+ * Offsets are signed 64-bit: `Number` loses precision above 2^53-1, so the
+ * +1 must be computed in `BigInt` and serialized back to a string.
+ */
 function nextOffset(offset: string): string {
-  return String(Number(offset) + 1);
+  return (BigInt(offset) + 1n).toString();
 }
 
 function keyToString(key: Buffer | string | null | undefined): string | null {
@@ -127,7 +131,9 @@ function isFatalTxError(error: unknown): boolean {
 function toBrokerError(context: string, error: unknown): BrokerError {
   if (error instanceof BrokerError) return error;
   const message = error instanceof Error ? error.message : String(error);
-  return new BrokerError(`${context}: ${message}`, error);
+  // Preserve native driver metadata (code / retriable / fatal / txn-abort)
+  // so callers can branch programmatically instead of matching strings.
+  return new BrokerError(`${context}: ${message}`, error, brokerErrorMetaFrom(error));
 }
 
 /**
@@ -149,6 +155,11 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
   private adminConnected = false;
   private consumers = new Set<ConsumerHandle>();
   private connected = false;
+  /** In-flight lazy-connect promises, coalescing concurrent connect()s. */
+  private connectPromise?: Promise<void>;
+  private producerConnectPromise?: Promise<void>;
+  private txProducerConnectPromise?: Promise<void>;
+  private adminConnectPromise?: Promise<void>;
   /** Tail of the transaction-slot queue: only one active tx per adapter. */
   private txQueueTail: Promise<void> = Promise.resolve();
   private activeTxRelease?: () => void;
@@ -165,9 +176,25 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
 
   async connect(): Promise<void> {
     if (this.connected) return;
-    const kafkaJS = await loadKafkaJS();
-    this.kafka = new kafkaJS.Kafka(this.buildGlobalConfig());
-    this.connected = true;
+    // Coalesce concurrent connect() calls onto one in-flight attempt so racing
+    // callers cannot each construct (and leak) their own Kafka client. A
+    // failed attempt is discarded, not cached, so a retry can succeed.
+    this.connectPromise ??= (async () => {
+      const kafkaJS = await loadKafkaJS();
+      this.kafka = new kafkaJS.Kafka(this.buildGlobalConfig());
+      this.connected = true;
+    })().catch((error: unknown) => {
+      this.connectPromise = undefined;
+      this.kafka = undefined;
+      this.connected = false;
+      throw error;
+    });
+    await this.connectPromise;
+  }
+
+  /** Log (never throw) a teardown step failure during disconnect. */
+  private logTeardownFailure(step: string, error: unknown): void {
+    this.config.logger?.error({ err: error }, `confluent adapter disconnect: ${step} failed`);
   }
 
   async disconnect(): Promise<void> {
@@ -179,28 +206,71 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     const handles = [...this.consumers];
     this.consumers.clear();
 
-    await Promise.allSettled(handles.map((h) => h.consumer.disconnect()));
+    const consumerResults = await Promise.allSettled(
+      handles.map((h) => h.consumer.disconnect()),
+    );
+    for (const [index, result] of consumerResults.entries()) {
+      if (result.status === 'rejected') {
+        this.logTeardownFailure(`consumer ${index} disconnect`, result.reason);
+      }
+    }
 
     // Flush must finish before disconnect starts, otherwise in-flight records
     // can be dropped; a failed flush still must not skip the teardown.
+    // Handles are nulled afterwards so a later connect() builds fresh native
+    // clients instead of reusing destroyed ones.
     if (this.producer && this.producerConnected) {
-      await this.producer.flush({ timeout: PRODUCER_FLUSH_TIMEOUT_MS }).catch(() => {});
-      await this.producer.disconnect().catch(() => {});
+      await this.producer
+        .flush({ timeout: PRODUCER_FLUSH_TIMEOUT_MS })
+        .catch((error: unknown) => this.logTeardownFailure('producer flush', error));
+      await this.producer
+        .disconnect()
+        .catch((error: unknown) => this.logTeardownFailure('producer disconnect', error));
       this.producerConnected = false;
     }
+    this.producer = undefined;
+    this.producerConnectPromise = undefined;
 
     if (this.txProducer && this.txProducerConnected) {
-      await this.txProducer.flush({ timeout: PRODUCER_FLUSH_TIMEOUT_MS }).catch(() => {});
-      await this.txProducer.disconnect().catch(() => {});
+      await this.txProducer
+        .flush({ timeout: PRODUCER_FLUSH_TIMEOUT_MS })
+        .catch((error: unknown) => this.logTeardownFailure('tx producer flush', error));
+      await this.txProducer
+        .disconnect()
+        .catch((error: unknown) => this.logTeardownFailure('tx producer disconnect', error));
       this.txProducerConnected = false;
     }
+    this.txProducer = undefined;
+    this.txProducerConnectPromise = undefined;
 
     if (this.admin && this.adminConnected) {
-      await Promise.allSettled([this.admin.disconnect()]);
+      const [result] = await Promise.allSettled([this.admin.disconnect()]);
+      if (result?.status === 'rejected') {
+        this.logTeardownFailure('admin disconnect', result.reason);
+      }
       this.adminConnected = false;
     }
+    this.admin = undefined;
+    this.adminConnectPromise = undefined;
 
+    this.kafka = undefined;
+    this.connectPromise = undefined;
     this.connected = false;
+  }
+
+  /**
+   * Active connectivity probe (admin `listTopics` round-trip) as opposed to
+   * `isConnected`, which only reflects local lifecycle state.
+   */
+  async healthCheck(): Promise<boolean> {
+    if (!this.connected) return false;
+    try {
+      const admin = await this.getAdmin();
+      await admin.listTopics();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async createTopics(topics: TopicConfig[]): Promise<void> {
@@ -210,7 +280,9 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
         topics: topics.map((t) => ({
           topic: t.name,
           numPartitions: t.numPartitions ?? 1,
-          replicationFactor: t.replicationFactor ?? 1,
+          // Omit when unspecified so the broker default applies (forcing 1
+          // would silently defeat multi-broker replication configuration).
+          replicationFactor: t.replicationFactor,
           configEntries: t.configEntries
             ? Object.entries(t.configEntries).map(([name, value]) => ({ name, value }))
             : undefined,
@@ -295,6 +367,11 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
         fromBeginning: options.fromBeginning ?? true,
         autoCommit: !manualCommit,
         allowAutoTopicCreation: false,
+        // Cooperative-sticky by default: incremental rebalancing means a
+        // joining/leaving member revokes only the partitions that move,
+        // instead of the classic stop-the-world revoke-everything pause.
+        partitionAssignors: (options.partitionAssignors ??
+          ['cooperative-sticky']) as KafkaJS.PartitionAssignors[],
       },
     });
 
@@ -310,9 +387,14 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
       throw toBrokerError('consumer connect failed', error);
     }
 
-    void consumer.run({
-      partitionsConsumedConcurrently:
-        options.concurrency && options.concurrency > 1 ? options.concurrency : 1,
+    // Awaited (not fire-and-forget): the facade resolves run() as soon as the
+    // polling loop is started, so startup/config failures reject here where
+    // consume() can surface them and clean up the handle instead of leaving
+    // a dead consumer registered (or crashing on an unhandled rejection).
+    try {
+      await consumer.run({
+        partitionsConsumedConcurrently:
+          options.concurrency && options.concurrency > 1 ? options.concurrency : 1,
       eachMessage: async ({ topic, partition, message }) => {
         const context: ConsumeContext = {
           commit: async () => {
@@ -376,10 +458,19 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
           parentContext,
         );
       },
-    });
+      });
+    } catch (error) {
+      this.consumers.delete(handle);
+      await consumer.disconnect().catch(() => {});
+      throw toBrokerError('consumer run failed', error);
+    }
 
     return async () => {
       this.consumers.delete(handle);
+      // stop() halts the polling/rebalance loop gracefully before the native
+      // handle is torn down; a plain disconnect() can lose the final
+      // offset commit and linger in rebalances.
+      await consumer.stop?.().catch(() => {});
       await consumer.disconnect();
     };
   }
@@ -522,6 +613,7 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     const producer = this.txProducer;
     this.txProducer = undefined;
     this.txProducerConnected = false;
+    this.txProducerConnectPromise = undefined;
     if (producer) await producer.disconnect().catch(() => {});
   }
 
@@ -537,8 +629,25 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
       });
     }
     if (!this.producerConnected) {
-      await this.producer.connect();
-      this.producerConnected = true;
+      // Coalesce concurrent first-use connects onto one attempt; on failure
+      // destroy the half-open handle so the next caller starts clean instead
+      // of wedging on a broken native producer.
+      const producer = this.producer;
+      this.producerConnectPromise ??= producer
+        .connect()
+        .then(() => {
+          this.producerConnected = true;
+        })
+        .catch(async (error: unknown) => {
+          this.producerConnectPromise = undefined;
+          if (this.producer === producer) {
+            this.producer = undefined;
+            this.producerConnected = false;
+          }
+          await producer.disconnect().catch(() => {});
+          throw error;
+        });
+      await this.producerConnectPromise;
     }
     return this.producer;
   }
@@ -556,8 +665,22 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
       });
     }
     if (!this.txProducerConnected) {
-      await this.txProducer.connect();
-      this.txProducerConnected = true;
+      const producer = this.txProducer;
+      this.txProducerConnectPromise ??= producer
+        .connect()
+        .then(() => {
+          this.txProducerConnected = true;
+        })
+        .catch(async (error: unknown) => {
+          this.txProducerConnectPromise = undefined;
+          if (this.txProducer === producer) {
+            this.txProducer = undefined;
+            this.txProducerConnected = false;
+          }
+          await producer.disconnect().catch(() => {});
+          throw error;
+        });
+      await this.txProducerConnectPromise;
     }
     return this.txProducer;
   }
@@ -568,8 +691,22 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
       this.admin = this.kafka!.admin();
     }
     if (!this.adminConnected) {
-      await this.admin.connect();
-      this.adminConnected = true;
+      const admin = this.admin;
+      this.adminConnectPromise ??= admin
+        .connect()
+        .then(() => {
+          this.adminConnected = true;
+        })
+        .catch(async (error: unknown) => {
+          this.adminConnectPromise = undefined;
+          if (this.admin === admin) {
+            this.admin = undefined;
+            this.adminConnected = false;
+          }
+          await admin.disconnect().catch(() => {});
+          throw error;
+        });
+      await this.adminConnectPromise;
     }
     return this.admin;
   }
@@ -601,15 +738,20 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     };
 
     if (connection.sasl) {
-      config['sasl.mechanisms'] = 'PLAIN';
+      config['sasl.mechanisms'] = connection.sasl.mechanism ?? 'PLAIN';
       config['sasl.username'] = connection.sasl.username;
       config['sasl.password'] = connection.sasl.password;
     }
 
-    if (connection.ssl) {
-      if (connection.ssl.ca) config['ssl.ca.location'] = connection.ssl.ca;
-      if (connection.ssl.cert) config['ssl.certificate.location'] = connection.ssl.cert;
-      if (connection.ssl.key) config['ssl.key.location'] = connection.ssl.key;
+    if (connection.ssl && typeof connection.ssl === 'object') {
+      const ssl = connection.ssl;
+      if (ssl.caPem) config['ssl.ca.pem'] = ssl.caPem;
+      else if (ssl.ca) config['ssl.ca.location'] = ssl.ca;
+      if (ssl.certPem) config['ssl.certificate.pem'] = ssl.certPem;
+      else if (ssl.cert) config['ssl.certificate.location'] = ssl.cert;
+      if (ssl.keyPem) config['ssl.key.pem'] = ssl.keyPem;
+      else if (ssl.key) config['ssl.key.location'] = ssl.key;
+      if (ssl.keyPassword) config['ssl.key.password'] = ssl.keyPassword;
     }
 
     // NOTE: never pass `logger: undefined` — the driver checks `hasOwn` and

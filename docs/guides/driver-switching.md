@@ -65,6 +65,27 @@ What each service connects to:
 | MirrorMaker 2 / multi-cluster | ❌ | ✅ |
 | SASL/TLS/ACL | ❌ | ✅ |
 
+### Known in-memory divergences (honest parity notes)
+
+The in-memory driver mirrors the confluent contract where it is cheap to do so
+(per-partition FIFO order at `concurrency: 1`, epoch-millisecond string
+timestamps, 64-bit-safe commit offsets, `connect()`/`autoConnect` lifecycle,
+`healthCheck()`), but the following real-Kafka behaviours are **simulated or
+absent** — do not rely on them in demos:
+
+- **Consumer groups**: each `consume()` subscription is independent. Two
+  subscriptions with the same `groupId` both receive every record (no shared
+  offsets, no rebalancing); `fromBeginning` replays this process's records.
+- **Redelivery**: offsets are recorded on `commit()` (and auto-recorded after
+  the handler resolves unless `memoryAutoCommit: false`), but an uncommitted
+  record is **not** redelivered after a handler failure — the retry/DLQ
+  pipeline still runs identically.
+- **Compaction**: `cleanup.policy=compact` is accepted at topic creation but
+  records are retained in memory for the process lifetime (tombstones are
+  delivered as null values, which is what the customer-view read model needs).
+- **Partition assignors / SASL / TLS**: `partitionAssignors`, SASL mechanisms
+  and `ssl` options are confluent-only; the in-memory driver ignores them.
+
 ## What changes, what doesn't
 
 - Apps and domain code are untouched — they talk to the port, not to a specific driver.

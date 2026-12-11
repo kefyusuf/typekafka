@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BrokerConfig } from '../src/config.js';
-import { BrokerStateError } from '../src/errors.js';
+import { BrokerError, BrokerStateError } from '../src/errors.js';
 import { createBroker } from '../src/index.js';
 
 const mocks = vi.hoisted(() => {
@@ -67,6 +67,7 @@ function fakeConsumer(overrides: Record<string, unknown> = {}) {
     disconnect: vi.fn().mockResolvedValue(undefined),
     subscribe: vi.fn().mockResolvedValue(undefined),
     run: vi.fn().mockResolvedValue(undefined),
+    stop: vi.fn().mockResolvedValue(undefined),
     commitOffsets: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
@@ -322,7 +323,8 @@ describe('ConfluentKafkaAdapter', () => {
         {
           topic: 'payments.completed',
           numPartitions: 1,
-          replicationFactor: 1,
+          // Omitted -> broker default applies (no forced replicationFactor: 1).
+          replicationFactor: undefined,
           configEntries: undefined,
         },
       ],
@@ -702,6 +704,190 @@ describe('ConfluentKafkaAdapter', () => {
 
     const [consumerConfig] = mocks.consumerCreate.mock.calls[0] ?? [];
     expect(consumerConfig).toMatchObject({ kafkaJS: { groupId: 'test-app-consumer' } });
+  });
+
+  describe('adapter hardening (#50)', () => {
+    it('commits offsets with 64-bit precision beyond Number.MAX_SAFE_INTEGER', async () => {
+      const consumer = fakeConsumer();
+      mocks.consumerCreate.mockReturnValue(consumer);
+      const broker = makeBroker();
+      await broker.connect();
+
+      const dispose = await broker.consume(['t'], async (_m, ctx) => {
+        await ctx.commit();
+      }, { groupId: 'g', manualCommit: true });
+
+      const [runConfig] = consumer.run.mock.calls[0] ?? [];
+      await runConfig.eachMessage({
+        topic: 't',
+        partition: 0,
+        message: {
+          key: null,
+          value: Buffer.from('{}'),
+          headers: undefined,
+          offset: '9007199254740993', // 2^53 + 1: Number() would round this
+          timestamp: '1',
+        },
+      });
+
+      expect(consumer.commitOffsets).toHaveBeenCalledWith([
+        { topic: 't', partition: 0, offset: '9007199254740994' },
+      ]);
+      await dispose();
+    });
+
+    it('surfaces consumer.run() startup failures and cleans up the dead handle', async () => {
+      const consumer = fakeConsumer({
+        run: vi.fn().mockRejectedValue(new Error('run blew up')),
+      });
+      mocks.consumerCreate.mockReturnValue(consumer);
+      const broker = makeBroker();
+      await broker.connect();
+
+      await expect(broker.consume(['t'], async () => {})).rejects.toThrow(
+        /consumer run failed: run blew up/,
+      );
+      expect(consumer.disconnect).toHaveBeenCalled();
+    });
+
+    it('defaults to cooperative-sticky assignors and stops the consumer on dispose', async () => {
+      const events: string[] = [];
+      const consumer = fakeConsumer({
+        stop: vi.fn(async () => { events.push('stop'); }),
+        disconnect: vi.fn(async () => { events.push('disconnect'); }),
+      });
+      mocks.consumerCreate.mockReturnValue(consumer);
+      const broker = makeBroker();
+      await broker.connect();
+
+      const dispose = await broker.consume(['t'], async () => {}, { groupId: 'g' });
+      const [consumerConfig] = mocks.consumerCreate.mock.calls[0] ?? [];
+      expect(consumerConfig.kafkaJS.partitionAssignors).toEqual(['cooperative-sticky']);
+
+      await dispose();
+      expect(events).toEqual(['stop', 'disconnect']);
+    });
+
+    it('coalesces concurrent first-use producer connects into one native connect', async () => {
+      let releaseConnect!: () => void;
+      const gate = new Promise<void>((r) => { releaseConnect = r; });
+      const producer = fakeProducer({
+        connect: vi.fn(async () => { await gate; }),
+      });
+      mocks.producerCreate.mockReturnValue(producer);
+      const broker = makeBroker();
+      await broker.connect();
+
+      const pending = Promise.all([
+        broker.produce('t', { a: 1 }),
+        broker.produce('t', { a: 2 }),
+        broker.produce('t', { a: 3 }),
+      ]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(producer.connect).toHaveBeenCalledTimes(1);
+      expect(mocks.producerCreate).toHaveBeenCalledTimes(1);
+
+      releaseConnect();
+      await pending;
+      await broker.disconnect();
+    });
+
+    it('destroys a half-open producer when connect fails so the next produce retries fresh', async () => {
+      const broken = fakeProducer({
+        connect: vi.fn().mockRejectedValue(new Error('cannot connect')),
+      });
+      const healthy = fakeProducer();
+      mocks.producerCreate
+        .mockReturnValueOnce(broken)
+        .mockReturnValueOnce(healthy);
+      const broker = makeBroker();
+      await broker.connect();
+
+      await expect(broker.produce('t', { a: 1 })).rejects.toThrow(/cannot connect/);
+      expect(broken.disconnect).toHaveBeenCalled();
+
+      const result = await broker.produce('t', { a: 2 });
+      expect(result.offset).toBe('42');
+      expect(mocks.producerCreate).toHaveBeenCalledTimes(2);
+
+      await broker.disconnect();
+    });
+
+    it('nulls native handles on disconnect so reconnect builds fresh clients', async () => {
+      const producer = fakeProducer();
+      mocks.producerCreate.mockReturnValue(producer);
+      const broker = makeBroker();
+      await broker.connect();
+      await broker.produce('t', { a: 1 });
+      await broker.disconnect();
+      expect(mocks.producerCreate).toHaveBeenCalledTimes(1);
+
+      await broker.connect();
+      await broker.produce('t', { a: 2 });
+      expect(mocks.producerCreate).toHaveBeenCalledTimes(2);
+
+      await broker.disconnect();
+    });
+
+    it('healthCheck probes the broker instead of trusting local state', async () => {
+      const admin = fakeAdmin({ listTopics: vi.fn().mockResolvedValue(['t']) });
+      mocks.adminCreate.mockReturnValue(admin);
+      const broker = makeBroker();
+
+      expect(await broker.healthCheck()).toBe(false);
+      await broker.connect();
+      expect(await broker.healthCheck()).toBe(true);
+
+      admin.listTopics = vi.fn().mockRejectedValue(new Error('broker unreachable'));
+      expect(await broker.healthCheck()).toBe(false);
+
+      await broker.disconnect();
+    });
+
+    it('maps SASL mechanism and inline SSL PEM/keyPassword into the global config', async () => {
+      const broker = makeBroker({
+        connection: {
+          brokers: ['kafka:9093'],
+          clientId: 'test-app',
+          sasl: { username: 'u', password: 'p', mechanism: 'SCRAM-SHA-256' },
+          ssl: { caPem: 'CA-PEM', keyPassword: 'secret' },
+        },
+      });
+      await broker.connect();
+
+      const [instance] = mocks.kafkaInstances;
+      expect(instance?.config).toMatchObject({
+        'security.protocol': 'sasl_ssl',
+        'sasl.mechanisms': 'SCRAM-SHA-256',
+        'sasl.username': 'u',
+        'ssl.ca.pem': 'CA-PEM',
+        'ssl.key.password': 'secret',
+      });
+
+      await broker.disconnect();
+    });
+
+    it('preserves native error code/retriable metadata on BrokerError', async () => {
+      const native = Object.assign(new Error('broker transport closed'), {
+        code: 'ERR__TRANSPORT',
+        isRetriable: true,
+        isFatal: false,
+      });
+      const producer = fakeProducer({
+        send: vi.fn().mockRejectedValue(native),
+      });
+      mocks.producerCreate.mockReturnValue(producer);
+      const broker = makeBroker();
+      await broker.connect();
+
+      const error = await broker.produce('t', { a: 1 }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(BrokerError);
+      expect((error as BrokerError).code).toBe('ERR__TRANSPORT');
+      expect((error as BrokerError).isRetriable).toBe(true);
+      expect((error as BrokerError).cause).toBe(native);
+
+      await broker.disconnect();
+    });
   });
 
   describe('transactions', () => {

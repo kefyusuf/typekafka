@@ -9,9 +9,13 @@ export const BrokerEnvSchema = z.object({
   BROKER_CLIENT_ID: nonEmpty('BROKER_CLIENT_ID').default('typekafka-demo'),
   BROKER_SASL_USERNAME: z.string().optional(),
   BROKER_SASL_PASSWORD: z.string().optional(),
+  BROKER_SASL_MECHANISM: z
+    .enum(['PLAIN', 'SCRAM-SHA-256', 'SCRAM-SHA-512'])
+    .default('PLAIN'),
   BROKER_SSL_CA_PATH: z.string().default(''),
   BROKER_SSL_CERT_PATH: z.string().default(''),
   BROKER_SSL_KEY_PATH: z.string().default(''),
+  BROKER_SSL_KEY_PASSWORD: z.string().default(''),
   SCHEMA_REGISTRY_URL: z.string().default(''),
   BROKER_MEMORY_AUTO_COMMIT: z
     .enum(['true', 'false'])
@@ -50,8 +54,8 @@ export interface AppConfig {
   driver: BrokerEnv['BROKER_DRIVER'];
   brokers: string[];
   clientId: string;
-  sasl?: { username: string; password: string };
-  ssl?: { ca?: string; cert?: string; key?: string };
+  sasl?: { username: string; password: string; mechanism?: BrokerEnv['BROKER_SASL_MECHANISM'] };
+  ssl?: { ca?: string; cert?: string; key?: string; keyPassword?: string };
   /** Schema Registry URL (Avro codec). Empty -> JSON codec. */
   schemaRegistryUrl: string;
   memoryAutoCommit: boolean;
@@ -87,14 +91,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     clientId: e.BROKER_CLIENT_ID,
     sasl:
       e.BROKER_SASL_USERNAME && e.BROKER_SASL_PASSWORD
-        ? { username: e.BROKER_SASL_USERNAME, password: e.BROKER_SASL_PASSWORD }
+        ? {
+            username: e.BROKER_SASL_USERNAME,
+            password: e.BROKER_SASL_PASSWORD,
+            mechanism: e.BROKER_SASL_MECHANISM,
+          }
         : undefined,
     ssl:
-      e.BROKER_SSL_CA_PATH || e.BROKER_SSL_CERT_PATH || e.BROKER_SSL_KEY_PATH
+      e.BROKER_SSL_CA_PATH ||
+      e.BROKER_SSL_CERT_PATH ||
+      e.BROKER_SSL_KEY_PATH ||
+      e.BROKER_SSL_KEY_PASSWORD
         ? {
             ...(e.BROKER_SSL_CA_PATH ? { ca: e.BROKER_SSL_CA_PATH } : {}),
             ...(e.BROKER_SSL_CERT_PATH ? { cert: e.BROKER_SSL_CERT_PATH } : {}),
             ...(e.BROKER_SSL_KEY_PATH ? { key: e.BROKER_SSL_KEY_PATH } : {}),
+            ...(e.BROKER_SSL_KEY_PASSWORD ? { keyPassword: e.BROKER_SSL_KEY_PASSWORD } : {}),
           }
         : undefined,
     schemaRegistryUrl: e.SCHEMA_REGISTRY_URL,
