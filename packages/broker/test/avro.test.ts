@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MockClient } from '@confluentinc/schemaregistry';
+import { AvroSerializer, SerdeType } from '@confluentinc/schemaregistry';
 import { BrokerError, MessageParseError } from '../src/errors.js';
 import { AvroCodec, createAvroCodec } from '../src/codec/avro.js';
 
@@ -178,6 +179,81 @@ describe('AvroCodec', () => {
     );
     const decoded = (await codec.deserialize('orders.created', wire)) as Record<string, unknown>;
     expect(decoded).toMatchObject({ orderId: 'ord_1', totalCents: 2500, note: 'n/a' });
+  });
+
+  it('round-trips int32 boundary quantity exactly; beyond int32 fails serialization', async () => {
+    const codec = new AvroCodec({ client: makeClient(), schemas });
+    const atMax = { orderId: 'ord_1', totalCents: 100, quantity: 2_147_483_647 };
+    const schemaWithQty = {
+      'orders.created': {
+        type: 'record',
+        name: 'OrderCreated',
+        fields: [
+          { name: 'orderId', type: 'string' },
+          { name: 'totalCents', type: 'long' },
+          { name: 'quantity', type: 'int' },
+        ],
+      },
+    };
+    const bounded = new AvroCodec({ client: makeClient(), schemas: schemaWithQty });
+    const wire = await bounded.serialize('orders.created', atMax);
+    expect(await bounded.deserialize('orders.created', wire as Buffer)).toMatchObject(atMax);
+    await expect(
+      bounded.serialize('orders.created', { ...atMax, quantity: 2_147_483_648 }),
+    ).rejects.toBeInstanceOf(MessageParseError);
+    void codec;
+  });
+
+  it('reads records written under the previous schema version (defaults filled)', async () => {
+    const client = makeClient();
+    const subject = 'orders.created-value';
+    // v1 schema: no currency/schemaVersion (pre-#56 shape).
+    const v1 = {
+      type: 'record',
+      name: 'OrderCreated',
+      fields: [
+        { name: 'orderId', type: 'string' },
+        { name: 'totalCents', type: 'long' },
+      ],
+    };
+    const v1Id = await client.register(subject, { schema: JSON.stringify(v1), schemaType: 'AVRO' }, true);
+    const oldWriter = new AvroSerializer(client, SerdeType.VALUE, {
+      autoRegisterSchemas: false,
+      useSchemaId: v1Id,
+    });
+    const oldBytes = await oldWriter.serialize('orders.created', {
+      orderId: 'ord_old',
+      totalCents: 999,
+    });
+
+    // Current codec registers v2 (adds currency/schemaVersion with defaults)
+    // as latest; the deserializer resolves old bytes against it.
+    const codec = new AvroCodec({
+      client,
+      schemas: {
+        'orders.created': {
+          type: 'record',
+          name: 'OrderCreated',
+          fields: [
+            { name: 'orderId', type: 'string' },
+            { name: 'totalCents', type: 'long' },
+            { name: 'currency', type: 'string', default: 'USD' },
+            { name: 'schemaVersion', type: 'int', default: 1 },
+          ],
+        },
+      },
+    });
+    await codec.init(); // registers v2 as latest; deserializer resolves against it
+    const decoded = (await codec.deserialize('orders.created', oldBytes)) as Record<
+      string,
+      unknown
+    >;
+    expect(decoded).toMatchObject({
+      orderId: 'ord_old',
+      totalCents: 999,
+      currency: 'USD',
+      schemaVersion: 1,
+    });
   });
 
   it('createAvroCodec builds a codec with an internal SchemaRegistryClient', async () => {

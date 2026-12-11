@@ -96,6 +96,38 @@ To add a field to an event:
 
 Change the compatibility level (e.g. to `FULL` or `NONE`) in `AvroCodec.registerAll()` only when you understand the trade-off — see [Why Schema Registry + Avro](#why-schema-registry--avro).
 
+## Numeric domain & compatibility
+
+One wire contract is enforced on every edge (Zod schema, Avro writer schema, JSON
+transport, and the outbox relay's publish-time validation). Values outside the
+common domain are **rejected** — never silently narrowed, rounded, or coerced:
+
+| Field(s) | Avro type | Common domain (Zod-enforced) |
+|---|---|---|
+| `OrderItem.quantity` | `int` | 1 .. 2,147,483,647 |
+| `CustomerUpdated.orderCount` | `int` | 0 .. 2,147,483,647 |
+| `priceCents`, `totalCents`, `amountCents`, `totalSpentCents` | `long` | 0 .. `Number.MAX_SAFE_INTEGER` (exact in JS + JSON + Avro) |
+| `schemaVersion` | `int` | literal `1` (defaulted) |
+
+- **Aggregates**: `OrderCreated.totalCents` must equal `sum(quantity × priceCents)`
+  exactly (checked with `BigInt`); the customer reducer throws on `orderCount`
+  int32 overflow and on spend exceeding the safe-integer domain.
+- **Identity of schemas**: the Zod schema, the registered writer schema
+  (`{topic}-value`, pinned by schema id at produce time), and supported reader
+  versions are locked together by the sync test
+  (`packages/domain/test/avro-schemas.test.ts`: Avro fields ≡ Zod keys) and the
+  compatibility fixture (`packages/broker/test/avro.test.ts`: previous-version
+  records decode with new-field defaults; boundary values round-trip exactly).
+- **Supported readers**: current schemaVersion (1) plus the previous version
+  (pre-`currency`/`schemaVersion`/`customerId` fields) — old records decode via
+  Avro defaults; new records are ignored-field-safe for old readers under
+  `BACKWARD` + additive-with-default evolution.
+- **Validation boundary**: `TypedPublisher` validates at publish,
+  consumers validate at parse, and the outbox relay re-validates stored
+  payloads at publish time (invalid stored rows back off into quarantine —
+  they are never silently published). Direct `broker.produce()` remains the
+  intentionally untyped escape hatch.
+
 ## Troubleshooting
 
 - **Registration failure** — a `BrokerError` ("schema registry registration failed for subject ...") means the registry was unreachable at first use. Check the registry container (`docker compose ps schema-registry`) and `SCHEMA_REGISTRY_URL`.

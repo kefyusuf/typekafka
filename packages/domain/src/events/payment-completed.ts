@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_MONEY_CENTS } from '../constants.js';
 
 /**
  * PaymentCompleted wire contract. `customerId` ties the payment to the
@@ -15,7 +16,7 @@ export const PaymentCompletedSchema = z.object({
   customerId: z.string().min(1),
   currency: z.literal('USD').default('USD'),
   schemaVersion: z.literal(1).default(1),
-  amountCents: z.number().int().positive(),
+  amountCents: z.number().int().positive().max(MAX_MONEY_CENTS),
   method: z.enum(['card', 'bank_transfer', 'wallet']),
 });
 
