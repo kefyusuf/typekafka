@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { SpanKind } from '@opentelemetry/api';
 import { EventEmitter } from 'node:events';
 import type { IMessageBroker } from '../port.js';
 import type {
@@ -153,11 +154,16 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
       partitionForKey(options.key ?? null, topicMeta.partitions);
 
     return withSpan(
-      'produce',
+      `publish ${topic}`,
       {
-        'messaging.system': 'kafka',
-        'messaging.destination': topic,
-        'messaging.destination_partition': partition,
+        kind: SpanKind.PRODUCER,
+        attributes: {
+          'messaging.system': 'kafka',
+          'messaging.destination.name': topic,
+          'messaging.operation.type': 'publish',
+          'messaging.operation.name': 'publish',
+          'messaging.kafka.destination.partition': partition,
+        },
       },
       async () => {
         const counterKey = `${topic}|${partition}`;
@@ -291,17 +297,25 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
       // Continue the trace that crossed the (in-memory) boundary.
       const parentContext = extractParentContext(message.headers);
       await withSpan(
-        'consume',
+        `process ${message.topic}`,
         {
-          'messaging.destination': message.topic,
-          topic: message.topic,
-          partition: message.partition,
-          offset: message.offset,
+          kind: SpanKind.CONSUMER,
+          attributes: {
+            'messaging.system': 'kafka',
+            'messaging.destination.name': message.topic,
+            ...(subscription.groupId
+              ? { 'messaging.consumer.group.name': subscription.groupId }
+              : {}),
+            'messaging.operation.type': 'process',
+            'messaging.operation.name': 'process',
+            'messaging.kafka.offset': message.offset,
+            'messaging.kafka.destination.partition': message.partition,
+          },
+          parentContext,
         },
         async () => {
           await subscription.handler(message, context);
         },
-        parentContext,
       );
       if (this.config.memoryAutoCommit !== false) {
         this.recordCommit(subscription, record);

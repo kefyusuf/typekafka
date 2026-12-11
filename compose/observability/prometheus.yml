@@ -1,6 +1,15 @@
 global:
   scrape_interval: 15s
 scrape_configs:
+  # NOTE on the producer target: the producer is a batch CLI that exits
+  # after publishing its sample events, so `producer:9464` is only UP while
+  # it runs and will normally show DOWN afterwards — that is expected, not
+  # a scraping failure. Long-running apps (consumer/web/customer-view)
+  # stay UP.
+  # NOTE on HTTP_BASIC_AUTH: when set on an app, its /metrics returns 401
+  # to unauthenticated scrapes. For local demos leave HTTP_BASIC_AUTH unset,
+  # or add a `basic_auth:` block with credentials from a file/secret —
+  # never hardcode real passwords in this committed file.
   - job_name: typekafka
     metrics_path: /metrics # prometheus default, kept explicit for clarity
     static_configs:

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { context, trace } from '@opentelemetry/api';
+import { context, propagation, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { CompositePropagator, W3CBaggagePropagator, W3CTraceContextPropagator } from '@opentelemetry/core';
 import {
   BasicTracerProvider,
   InMemorySpanExporter,
@@ -17,6 +18,13 @@ describe('trace context propagation', () => {
     // which is what makes `trace.getActiveSpan()` work inside a span. Install
     // the equivalent so the producer->consumer linking can be exercised here.
     context.setGlobalContextManager(new AsyncLocalStorageContextManager());
+    // Mirror what NodeSDK.start() registers in production: the default
+    // W3C TraceContext + Baggage composite propagator.
+    propagation.setGlobalPropagator(
+      new CompositePropagator({
+        propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+      }),
+    );
     exporter = new InMemorySpanExporter();
     provider = new BasicTracerProvider({
       spanProcessors: [new SimpleSpanProcessor(exporter)],
@@ -29,6 +37,7 @@ describe('trace context propagation', () => {
     await provider.shutdown();
     trace.disable();
     context.disable();
+    propagation.disable();
   });
 
   it('injects a well-formed traceparent and reconstructs the parent context', () => {
@@ -63,5 +72,34 @@ describe('trace context propagation', () => {
     expect(injectTraceContext({ a: '1' })).toEqual({ a: '1' });
     expect(extractParentContext({})).toBeUndefined();
     expect(extractParentContext({ traceparent: 'garbage' })).toBeUndefined();
+    // W3C-invalid contexts must be rejected, not trusted:
+    // all-zero trace/span ids, uppercase hex, version ff.
+    const zero = '00-00000000000000000000000000000000-0000000000000000-01';
+    expect(extractParentContext({ traceparent: zero })).toBeUndefined();
+    const upper = '00-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-BBBBBBBBBBBBBBBB-01';
+    expect(extractParentContext({ traceparent: upper })).toBeUndefined();
+    const versionFf = 'ff-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01';
+    expect(extractParentContext({ traceparent: versionFf })).toBeUndefined();
+    // Zero span id with valid trace id is also invalid.
+    const zeroSpan = '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0000000000000000-01';
+    expect(extractParentContext({ traceparent: zeroSpan })).toBeUndefined();
+  });
+
+  it('preserves tracestate across extraction and re-injection', () => {
+    const carrier = {
+      traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01',
+      tracestate: 'vendor=value,other=thing',
+    };
+    const parentCtx = extractParentContext(carrier);
+    expect(parentCtx).toBeDefined();
+
+    const tracer = trace.getTracer('test');
+    context.with(parentCtx!, () => {
+      tracer.startActiveSpan('child', (span) => {
+        const headers = injectTraceContext({});
+        expect(headers?.['tracestate']).toBe('vendor=value,other=thing');
+        span.end();
+      });
+    });
   });
 });

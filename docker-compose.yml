@@ -622,7 +622,9 @@ services:
     # v2.53.0 pinned: stable release; newer majors change CLI flags.
     image: prom/prometheus:v2.53.0
     container_name: typekafka-prometheus
-    command: --config.file=/etc/prometheus/prometheus.yml
+    # Bounded TSDB retention (7d); without it the prometheus-data volume
+    # grows until the disk-full watermark stops ingestion.
+    command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.retention.time=7d
     volumes:
       - ./compose/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus

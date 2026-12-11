@@ -3,11 +3,32 @@ receivers:
     protocols:
       http:
         endpoint: 0.0.0.0:4318
+processors:
+  # Backpressure: drop (with telemetry) instead of OOMing the collector
+  # when downstream/debug output can't keep up.
+  memory_limiter:
+    # Hard limit on collector heap; tuning knob for memory-constrained hosts.
+    limit_mib: 256
+    spike_limit_mib: 64
+    check_interval: 1s
+  batch:
+    timeout: 5s
+    send_batch_size: 512
 exporters:
   debug:
     verbosity: detailed
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
 service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      # Explicit bind: Prometheus scrapes otel-collector:8888 (see
+      # prometheus.yml); relying on the default could bind loopback only.
+      address: 0.0.0.0:8888
   pipelines:
     traces:
       receivers: [otlp]
+      processors: [memory_limiter, batch]
       exporters: [debug]
