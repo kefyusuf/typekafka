@@ -58,7 +58,7 @@ What each service connects to:
 | Core pipeline (produce/consume/offsets/DLQ) | ✅ | ✅ |
 | In-process retry (backoff + jitter) | ✅ | ✅ |
 | Retry topic + scheduled retry | ❌ (in-process only) | ✅ |
-| Transactions / exactly-once outbox | ❌ | ✅ |
+| Transactions / transactional outbox (at-least-once; see README) | ❌ | ✅ |
 | Schema Registry + Avro | ❌ | ✅ |
 | Compacted topics / customer-360 | ✅ (simulated) | ✅ |
 | Observability (OTel + metrics) | ✅ | ✅ |

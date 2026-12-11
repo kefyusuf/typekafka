@@ -26,7 +26,7 @@ Kafka UI (`:8080`) is configured with **two** clusters: `local` (the primary, `k
 
 ## How it fits in this repo
 
-Mirroring is **cluster-level tooling** — it sits entirely in `docker-compose.yml` and `compose/mirror/mm2.properties`. The Node apps keep talking to the primary cluster (`kafka:9092` via `BROKER_BROKERS`) and are not aware a second cluster exists. `mirror-maker` is not a Node app either — it is the Confluent JVM image, and from the repo's point of view it is just another compose service with a mounted config file. That is why the [driver matrix](../README.md#switching-drivers) marks MirrorMaker 2 / multi-cluster as `❌ | ✅`: it is not a capability of either Node driver, it needs **real Kafka clusters**, so it cannot be exercised by the in-memory driver or the unit tests.
+Mirroring is **cluster-level tooling** — it sits entirely in `docker-compose.yml` and `compose/mirror/mm2.properties`. The Node apps keep talking to the primary cluster (`kafka:9092` via `BROKER_BROKERS`) and are not aware a second cluster exists. `mirror-maker` is not a Node app either — it is a JVM service (MM2 standalone from the `apache/kafka` image), and from the repo's point of view it is just another compose service with a mounted config file. That is why the [driver matrix](../../README.md#switching-drivers) marks MirrorMaker 2 / multi-cluster as `❌ | ✅`: it is not a capability of either Node driver, it needs **real Kafka clusters**, so it cannot be exercised by the in-memory driver or the unit tests.
 
 ## Config walkthrough
 
@@ -39,7 +39,7 @@ The whole flow lives in `compose/mirror/mm2.properties`, mounted read-only into 
 | `target.bootstrap.servers = kafka-b:9092` | The second cluster. On the compose network its port is still `9092`; `9094` is only the host-side mapping. |
 | `source->target.enabled = true` | Turns the source→target **flow** on. A flow without `enabled` and a `topics` selector does nothing. |
 | `target->source.enabled = false` | No reverse mirror — this repo is one-way. Without this, MM2 would also try to copy target→source. |
-| `source->target.topics = orders.*` | The topic filter. `orders.*` matches `orders.created`, `orders.payment.*` and `orders.dlq`. The compacted `customers` topic is deliberately **not** matched, so it is not mirrored. |
+| `source->target.topics = orders.*` | The topic filter. `orders.*` matches `orders.created`, `orders.dlq` and the tiered retry topics (`orders.retry.2s`/`.10s`/`.60s`). Note `payments.completed` does **not** match (it starts with `payments.`, not `orders.`) and is deliberately not mirrored; neither is the compacted `customers` topic. |
 | `replication.factor = 1` × 4 | MM2's **internal** topics — `heartbeats`, `checkpoints`, `mm2-offset-syncs` — must use RF 1 because both clusters are single-node. On a multi-broker cluster these should be raised (default is 3). |
 | `tasks.max = 1` | One MM2 task per flow — fine for a demo; more tasks spread the copying of topics/partitions across parallel workers. |
 | `sync.topic.acls.enabled = false` | No ACL sync. There are no ACLs here, and enabling it only fails on a cluster that has no ACLs configured. |
@@ -65,7 +65,7 @@ The second command starts `kafka-b` (a second single-node KRaft cluster on host 
 docker compose exec kafka-b /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
 ```
 
-   Expect `orders.created`, `orders.payment.*` and `orders.dlq` (mirrored copies — MM2 names the mirrored topics after their originals with default remote-topic naming), plus MM2's internal topics `heartbeats`, `checkpoints` and `mm2-offset-syncs`. **`customers` must not appear** — it is not matched by `orders.*`.
+   Expect `orders.created`, `orders.dlq` and the `orders.retry.*` tiers (mirrored copies under their **original names** — `mm2.properties` sets `IdentityReplicationPolicy`, so no `source.` prefix is added), plus MM2's internal topics (`heartbeats`, `source.checkpoints.internal`, `mm2-*.internal`). **`customers` and `payments.completed` must not appear** — neither matches `orders.*`.
 3. **Kafka UI** — [http://localhost:8080](http://localhost:8080) lists both clusters. The `mirror` cluster's topic list shows the same mirrored `orders.*` topics.
 4. **Read the copy** — consume a mirrored record straight from the target to prove the copy exists:
 

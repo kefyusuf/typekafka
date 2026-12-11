@@ -71,6 +71,29 @@ describe('customer changelog', () => {
     expect(state.orderCount).toBe(2);
   });
 
+  it('applyOrder throws when orderCount would overflow int32', () => {
+    const order = createSampleOrder(1);
+    const state = applyOrder(undefined, order);
+    const maxed: CustomerState = { ...state, orderCount: 2_147_483_647 };
+    expect(() => applyOrder(maxed, { ...createSampleOrder(4), customerId: order.customerId })).toThrow(
+      /overflow/,
+    );
+  });
+
+  it('applyPayment throws when totalSpentCents would exceed the safe-integer domain', () => {
+    const order = createSampleOrder(1);
+    const state = applyOrder(undefined, order);
+    const rich: CustomerState = { ...state, totalSpentCents: Number.MAX_SAFE_INTEGER };
+    const payment = createSamplePayment(order); // amountCents >= 1 pushes over
+    expect(() => applyPayment(rich, payment)).toThrow(/overflow/);
+    // Exactly at the max is fine.
+    const exact = applyPayment(
+      { ...state, totalSpentCents: Number.MAX_SAFE_INTEGER - payment.amountCents },
+      payment,
+    );
+    expect(exact.totalSpentCents).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
   it('toCustomerUpdated emits currency/schemaVersion and accepts an injected eventId', () => {
     const order = createSampleOrder(1);
     const state = applyOrder(undefined, order);

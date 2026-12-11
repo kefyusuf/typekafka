@@ -12,7 +12,7 @@
 ## Project layout
 
 ```
-apps/                 runnable applications (producer, consumer, web)
+apps/                 runnable applications (producer, consumer, web, customer-view)
 packages/             shared libraries (broker, domain, infra)
 docs/                 concept guides and driver-switching guide
 docker-compose.yml    local Kafka stack for manual verification
@@ -32,7 +32,7 @@ docker-compose.yml    local Kafka stack for manual verification
 
 ## Tests
 
-- `npm test` runs the Vitest suite (140 tests; no Kafka required — tests use the in-memory driver and `node:sqlite` `:memory:` databases)
+- `npm test` runs the Vitest suite (290 tests across packages + apps incl. customer-view; no Kafka required — tests use the in-memory driver and `node:sqlite` `:memory:` databases). `npm run test:coverage` additionally enforces coverage thresholds, and `npm run test:integration` runs the Docker-gated real-Kafka suite
 - Add a test for any new behavior
 - Run `npm run typecheck` and `npm run lint` before pushing
 
