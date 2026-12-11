@@ -4,6 +4,7 @@ services:
     # bitnami/kafka was pulled from Docker Hub, so we use apache/kafka instead.
     image: apache/kafka:3.7.0
     container_name: typekafka-kafka
+    init: true
     environment:
       # KRaft combined mode: single node runs controller + broker.
       # Env vars use the KAFKA_ prefix and map to server.properties keys
@@ -53,6 +54,7 @@ services:
     # render a login screen by default even with auth disabled.
     image: provectuslabs/kafka-ui:v0.7.2
     container_name: typekafka-ui
+    init: true
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -96,6 +98,11 @@ services:
         limits:
           cpus: "1.0"
           memory: "512M"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     depends_on:
       kafka:
         condition: service_healthy
@@ -139,6 +146,7 @@ services:
   kafka-b:
     image: apache/kafka:3.7.0
     container_name: typekafka-kafka-b
+    init: true
     profiles: ["mirror"]
     environment:
       # KRaft combined mode: single node runs controller + broker.
@@ -194,6 +202,7 @@ services:
     # start with it. Standalone MM2 reads the same mm2.properties format.
     image: apache/kafka:3.7.0
     container_name: typekafka-mirror-maker
+    init: true
     profiles: ["mirror"]
     entrypoint: ["/opt/kafka/bin/connect-mirror-maker.sh", "/tmp/config/mm2.properties"]
     volumes:
@@ -229,6 +238,7 @@ services:
     # broker private key or passwords. Runs only with `--profile security`.
     image: apache/kafka:3.7.0
     container_name: typekafka-security-certs-init
+    init: true
     profiles: ["security"]
     entrypoint: ["/bin/sh", "/tmp/security/certs-init.sh"]
     volumes:
@@ -257,6 +267,7 @@ services:
     # security-certs-init (mounted at the image's expected secrets path).
     image: apache/kafka:3.7.0
     container_name: typekafka-kafka-secured
+    init: true
     profiles: ["security"]
     volumes:
       - security-broker-certs:/etc/kafka/secrets:ro
@@ -342,6 +353,7 @@ services:
     # secured apps start only after it completes.
     image: apache/kafka:3.7.0
     container_name: typekafka-security-init
+    init: true
     profiles: ["security"]
     entrypoint: ["/bin/sh", "/tmp/security/security-init.sh"]
     volumes:
@@ -379,6 +391,7 @@ services:
       context: .
       dockerfile: apps/producer/Dockerfile
     container_name: typekafka-producer
+    init: true
     environment:
       SERVICE_NAME: producer
       BROKER_DRIVER: confluent
@@ -408,6 +421,7 @@ services:
       context: .
       dockerfile: apps/consumer/Dockerfile
     container_name: typekafka-consumer
+    init: true
     environment:
       SERVICE_NAME: consumer
       BROKER_DRIVER: confluent
@@ -430,6 +444,13 @@ services:
         limits:
           cpus: "1.0"
           memory: "512M"
+    healthcheck:
+      # Consumer is a worker: readiness = metrics/probe server /readyz
+      # (broker connected). METRICS_PORT is always set above.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${METRICS_PORT:-9465}/readyz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     depends_on:
       kafka:
         condition: service_healthy
@@ -439,6 +460,7 @@ services:
       context: .
       dockerfile: apps/web/Dockerfile
     container_name: typekafka-web
+    init: true
     ports:
       - "127.0.0.1:3000:3000"
     environment:
@@ -488,6 +510,7 @@ services:
       context: .
       dockerfile: apps/customer-view/Dockerfile
     container_name: typekafka-customer-view
+    init: true
     ports:
       - "127.0.0.1:3001:3001"
     environment:
@@ -528,6 +551,7 @@ services:
       context: .
       dockerfile: apps/producer/Dockerfile
     container_name: typekafka-producer-secured
+    init: true
     profiles: ["security"]
     volumes:
       - security-certs:/certs:ro
@@ -560,6 +584,7 @@ services:
       context: .
       dockerfile: apps/consumer/Dockerfile
     container_name: typekafka-consumer-secured
+    init: true
     profiles: ["security"]
     volumes:
       - security-certs:/certs:ro
@@ -599,8 +624,12 @@ services:
   otel-collector:
     # 0.111.0 pinned: known-good contrib release for the otlp receiver +
     # debug exporter used here; avoids drift from a `latest` tag.
+    # No in-image healthcheck: the distroless collector image ships no
+    # shell/wget probe binary. Liveness is covered by the health_check
+    # extension (0.0.0.0:13133) and Prometheus scraping :8888 instead.
     image: otel/opentelemetry-collector-contrib:0.111.0
     container_name: typekafka-otel-collector
+    init: true
     command: --config /etc/otel-collector.yaml
     volumes:
       - ./compose/observability/otel-collector.yaml:/etc/otel-collector.yaml:ro
@@ -622,6 +651,7 @@ services:
     # v2.53.0 pinned: stable release; newer majors change CLI flags.
     image: prom/prometheus:v2.53.0
     container_name: typekafka-prometheus
+    init: true
     # Bounded TSDB retention (7d); without it the prometheus-data volume
     # grows until the disk-full watermark stops ingestion.
     command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.retention.time=7d
@@ -641,11 +671,17 @@ services:
         limits:
           cpus: "1.0"
           memory: "1G"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   grafana:
     # 11.1.0 pinned: supports dashboard schemaVersion 39 used here.
     image: grafana/grafana:11.1.0
     container_name: typekafka-grafana
+    init: true
     ports:
       - "127.0.0.1:3002:3000" # host 3000 is taken by the web app
     volumes:
@@ -666,6 +702,11 @@ services:
         limits:
           cpus: "1.0"
           memory: "512M"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   # Shared with clients: contains ONLY the public CA certificate (ca.pem).

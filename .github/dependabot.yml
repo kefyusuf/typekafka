@@ -7,11 +7,30 @@ updates:
     groups:
       dev-dependencies:
         dependency-type: development
+      # React must move in lockstep: splitting react from react-dom caused
+      # a live React 19 / ReactDOM 18 mismatch on main (PRs #34/#37).
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
     open-pull-requests-limit: 5
     ignore:
       # typescript-eslint peers cap TypeScript below 7; revisit when it supports TS 7.
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
+      # @types/node tracks the Node 22 runtime (engines >=22, CI Node 22,
+      # node:22-alpine images); major bumps arrive only with a runtime bump.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+
+  # The packed-tarball example has its own manifest/lockfile story.
+  - package-ecosystem: npm
+    directory: /examples/hello-roundtrip
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
 
   - package-ecosystem: github-actions
     directory: /
@@ -31,3 +50,10 @@ updates:
       # Node 24 ABI; Node 26+ images fail npm ci. Revisit when it catches up.
       - dependency-name: node
         update-types: ["version-update:semver-major"]
+
+  # Image tags referenced from docker-compose.yml (kafka, kafka-ui, ...).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

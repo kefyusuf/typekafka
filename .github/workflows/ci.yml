@@ -6,12 +6,25 @@ on:
   pull_request:
     branches: [main]
 
+# Least-privilege GITHUB_TOKEN for every job (overridable per-job).
+permissions:
+  contents: read
+
+# Cancel superseded PR runs; never cancel main-push runs mid-flight.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     name: Lint · Typecheck · Test
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # GitHub-hosted runners ship with Docker, so the Testcontainers-based
-    # real-Kafka integration suite runs here too; it skips gracefully if not.
+    # real-Kafka integration suite runs here too. REQUIRE_DOCKER=true makes
+    # a missing/broken Docker a hard failure instead of a silent skip.
+    env:
+      REQUIRE_DOCKER: 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,6 +37,12 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Verify allowScripts sync with lockfile
+        run: node scripts/check-allow-scripts.mjs
+
+      - name: Security audit gate (fail on non-allowlisted high/critical)
+        run: node scripts/audit-gate.mjs
 
       - name: Build
         run: npm run build
@@ -38,13 +57,36 @@ jobs:
         run: npm test
 
       # GitHub-hosted runners ship with Docker, so the Testcontainers-based
-      # real-Kafka integration suite runs here too; it skips gracefully if not.
+      # real-Kafka integration suite runs here too; REQUIRE_DOCKER=true
+      # (job env above) fails the job if Docker is unavailable instead of
+      # silently skipping the suite.
       - name: Test (integration, Docker-gated)
         run: npm run test:integration
+
+  docker-build:
+    name: Docker images build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build producer image
+        run: docker build -f apps/producer/Dockerfile -t typekafka-producer:ci .
+
+      - name: Build consumer image
+        run: docker build -f apps/consumer/Dockerfile -t typekafka-consumer:ci .
+
+      - name: Build web image
+        run: docker build -f apps/web/Dockerfile -t typekafka-web:ci .
+
+      - name: Build customer-view image
+        run: docker build -f apps/customer-view/Dockerfile -t typekafka-customer-view:ci .
 
   examples:
     name: Examples (packed tarballs)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,6 +128,7 @@ jobs:
   compose-config:
     name: Validate compose files
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
         profile: [base, schema-registry, observability, mirror, security]
