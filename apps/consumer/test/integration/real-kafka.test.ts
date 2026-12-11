@@ -4,13 +4,8 @@ import { promisify } from 'node:util';
 import { KafkaContainer, type StartedKafkaContainer } from '@testcontainers/kafka';
 import { createBroker } from '@typekafka/broker';
 import type { IMessageBroker, KafkaMessage } from '@typekafka/broker';
-import {
-  DLQ_TOPIC,
-  TOPIC_ORDER_CREATED,
-  createSampleOrder,
-  parseEvent,
-  type OrderCreated,
-} from '@typekafka/domain';
+import { DLQ_TOPIC, TOPIC_ORDER_CREATED, parseEvent, type OrderCreated } from '@typekafka/domain';
+import { createSampleOrder } from '@typekafka/domain/testing';
 import { DlqManager, createIdempotencyFilter, type AppLogger } from '@typekafka/infra';
 import { createHandlerRunner } from '../../src/handler-runner.js';
 

@@ -1,12 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  parseEvent,
-  createSampleOrder,
-  createSamplePayment,
-  TOPIC_ORDER_CREATED,
-  TOPIC_PAYMENT_COMPLETED,
-  type EventOf,
-} from '../src/index.js';
+import { parseEvent, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED, type EventOf } from '../src/index.js';
+import { createSampleOrder, createSamplePayment } from '../src/sample/sample-events.js';
 
 describe('event schemas', () => {
   it('parses a valid order.created payload', () => {
@@ -17,6 +11,32 @@ describe('event schemas', () => {
     expect(parsed.eventId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
     );
+  });
+
+  it('rejects an order whose totalCents does not equal sum(quantity*priceCents)', () => {
+    const order = createSampleOrder(1);
+    expect(() =>
+      parseEvent(TOPIC_ORDER_CREATED, { ...order, totalCents: order.totalCents + 1 }),
+    ).toThrow(/totalCents/);
+  });
+
+  it('fills currency/schemaVersion defaults for legacy payloads', () => {
+    const order = createSampleOrder(1);
+    const legacy: Record<string, unknown> = { ...order };
+    delete legacy['currency'];
+    delete legacy['schemaVersion'];
+    const parsed = parseEvent(TOPIC_ORDER_CREATED, legacy);
+    expect(parsed.currency).toBe('USD');
+    expect(parsed.schemaVersion).toBe(1);
+  });
+
+  it('payment carries customerId and rejects payloads without it', () => {
+    const order = createSampleOrder(1);
+    const payment = createSamplePayment(order);
+    expect(payment.customerId).toBe(order.customerId);
+    const legacy: Record<string, unknown> = { ...payment };
+    delete legacy['customerId'];
+    expect(() => parseEvent(TOPIC_PAYMENT_COMPLETED, legacy)).toThrow();
   });
 
   it('rejects a payload that violates the schema', () => {

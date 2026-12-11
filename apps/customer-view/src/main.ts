@@ -1,14 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createBroker, type IMessageBroker } from '@typekafka/broker';
-import {
-  CUSTOMER_TOPIC,
-  applyOrder,
-  applyPayment,
-  createSampleOrder,
-  createSamplePayment,
-  toCustomerUpdated,
-  type CustomerUpdated,
-} from '@typekafka/domain';
+import { CUSTOMER_TOPIC, applyOrder, applyPayment, toCustomerUpdated, type CustomerUpdated } from '@typekafka/domain';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
 import {
   buildBrokerConfig,
   createLogger,

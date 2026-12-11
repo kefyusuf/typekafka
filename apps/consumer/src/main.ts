@@ -1,16 +1,8 @@
 import { createBroker, type Disposer } from '@typekafka/broker';
-import {
-  DLQ_TOPIC,
-  TELEMETRY_TOPIC,
-  TOPIC_ORDER_CREATED,
-  TOPIC_PAYMENT_COMPLETED,
-  createNotificationHandler,
-  createSampleOrder,
-  createSamplePayment,
-  parseEvent,
-  type OrderCreated,
-  type PaymentCompleted,
-} from '@typekafka/domain';
+import { DLQ_TOPIC, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED, parseEvent, type OrderCreated, type PaymentCompleted } from '@typekafka/domain';
+import { TELEMETRY_TOPIC } from '@typekafka/domain/telemetry';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
+import { createNotificationHandler } from '@typekafka/domain/handlers';
 import {
   buildBrokerConfig,
   createLogger,

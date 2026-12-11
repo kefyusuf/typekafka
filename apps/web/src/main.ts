@@ -3,12 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createBroker } from '@typekafka/broker';
-import {
-  CUSTOMER_TOPIC,
-  TELEMETRY_TOPIC,
-  TOPIC_ORDER_CREATED,
-  TOPIC_PAYMENT_COMPLETED,
-} from '@typekafka/domain';
+import { CUSTOMER_TOPIC, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED } from '@typekafka/domain';
+import { TELEMETRY_TOPIC } from '@typekafka/domain/telemetry';
 import {
   buildBrokerConfig,
   createLogger,

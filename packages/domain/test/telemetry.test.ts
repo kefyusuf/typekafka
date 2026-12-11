@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TelemetryEventSchema, TELEMETRY_TOPIC } from '../src/events/index.js';
+import { TelemetryEventSchema, TELEMETRY_TOPIC } from '../src/events/telemetry.js';
 
 const base = {
   type: 'produced',

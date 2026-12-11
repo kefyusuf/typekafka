@@ -2,13 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import express from 'express';
 import type { Disposer, IMessageBroker } from '@typekafka/broker';
-import {
-  TELEMETRY_TOPIC,
-  TelemetryEventSchema,
-  createSamplePayment,
-  OVERSIZED_THRESHOLD_CENTS,
-  type OrderCreated,
-} from '@typekafka/domain';
+import { OVERSIZED_THRESHOLD_CENTS, type OrderCreated } from '@typekafka/domain';
+import { TELEMETRY_TOPIC, TelemetryEventSchema } from '@typekafka/domain/telemetry';
+import { createSamplePayment } from '@typekafka/domain/testing';
 import { z } from 'zod';
 import {
   createBasicAuthMiddleware,
@@ -132,6 +128,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
       occurredAt: new Date().toISOString(),
       orderId: `ORD-${randomUUID().slice(0, 8).toUpperCase()}`,
       customerId,
+      currency: 'USD',
+      schemaVersion: 1,
       items: [{ sku, quantity, priceCents: unitPriceCents }],
       totalCents: quantity * unitPriceCents,
     };

@@ -1,9 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  TelemetryEventSchema,
-  type TelemetryEvent,
-  type TelemetryEventType,
-} from '@typekafka/domain';
+import { TelemetryEventSchema, type TelemetryEvent, type TelemetryEventType } from '@typekafka/domain/telemetry';
 import { FlowDiagram } from './FlowDiagram.js';
 import { EventLog } from './EventLog.js';
 import { OrderForm } from './OrderForm.js';

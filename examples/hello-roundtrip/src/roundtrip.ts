@@ -1,10 +1,6 @@
 import { createBroker } from '@typekafka/broker';
-import {
-  TOPIC_ORDER_CREATED,
-  createSampleOrder,
-  parseEvent,
-  type OrderCreated,
-} from '@typekafka/domain';
+import { TOPIC_ORDER_CREATED, parseEvent, type OrderCreated } from '@typekafka/domain';
+import { createSampleOrder } from '@typekafka/domain/testing';
 
 export interface RoundtripResult {
   produced: OrderCreated;

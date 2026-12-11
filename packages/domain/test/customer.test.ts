@@ -1,14 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  CUSTOMER_TOPIC,
-  applyOrder,
-  applyPayment,
-  createSampleOrder,
-  createSamplePayment,
-  parseEvent,
-  toCustomerUpdated,
-  type CustomerState,
-} from '../src/index.js';
+import { CUSTOMER_TOPIC, applyOrder, applyPayment, parseEvent, toCustomerUpdated, type CustomerState } from '../src/index.js';
+import { createSampleOrder, createSamplePayment } from '../src/sample/sample-events.js';
 
 describe('customer changelog', () => {
   it('parses a valid customer.updated payload', () => {
@@ -42,7 +34,9 @@ describe('customer changelog', () => {
 
   it('applyOrder accumulates across orders without mutating prior state', () => {
     const first = createSampleOrder(1);
-    const second = createSampleOrder(2);
+    // Same customer (the old test accidentally merged CUST-1002+CUST-1003,
+    // which the customerId guard now correctly forbids).
+    const second = { ...createSampleOrder(4), customerId: first.customerId };
     const prior = applyOrder(undefined, first);
     const state = applyOrder(prior, second);
 
@@ -51,6 +45,40 @@ describe('customer changelog', () => {
     expect(prior.orderCount).toBe(1);
     expect(state.orderCount).toBe(2);
     expect(state.totalSpentCents).toBe(0);
+  });
+
+  it('applyOrder rejects orders for a different customer', () => {
+    const first = createSampleOrder(1);
+    const other = createSampleOrder(2);
+    expect(other.customerId).not.toBe(first.customerId);
+    const prior = applyOrder(undefined, first);
+    expect(() => applyOrder(prior, other)).toThrow(/customer mismatch/);
+  });
+
+  it('applyPayment rejects payments for a different customer', () => {
+    const order = createSampleOrder(1);
+    const state = applyOrder(undefined, order);
+    const foreignPayment = { ...createSamplePayment(order), customerId: 'CUST-9999' };
+    expect(() => applyPayment(state, foreignPayment)).toThrow(/customer mismatch/);
+  });
+
+  it('timestamps are monotonic: out-of-order events never regress lastOrderAt/updatedAt', () => {
+    const later = { ...createSampleOrder(1), occurredAt: '2026-01-02T00:00:00.000Z' };
+    const earlier = { ...createSampleOrder(4), occurredAt: '2026-01-01T00:00:00.000Z' };
+    const state = applyOrder(applyOrder(undefined, later), earlier);
+    expect(state.lastOrderAt).toBe('2026-01-02T00:00:00.000Z');
+    expect(state.updatedAt).toBe('2026-01-02T00:00:00.000Z');
+    expect(state.orderCount).toBe(2);
+  });
+
+  it('toCustomerUpdated emits currency/schemaVersion and accepts an injected eventId', () => {
+    const order = createSampleOrder(1);
+    const state = applyOrder(undefined, order);
+    const updated = toCustomerUpdated(state, '11111111-1111-4111-8111-111111111111');
+    expect(updated.eventId).toBe('11111111-1111-4111-8111-111111111111');
+    expect(updated.currency).toBe('USD');
+    expect(updated.schemaVersion).toBe(1);
+    expect(updated.customerId).toBe(order.customerId);
   });
 
   it('applyPayment increments totalSpentCents and leaves order fields unchanged', () => {

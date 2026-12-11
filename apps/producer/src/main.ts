@@ -2,17 +2,8 @@ import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createBroker } from '@typekafka/broker';
 import { parseProducerCount, parseProducerDelayMs } from './args.js';
-import {
-  CUSTOMER_TOPIC,
-  TOPIC_ORDER_CREATED,
-  TOPIC_PAYMENT_COMPLETED,
-  applyOrder,
-  applyPayment,
-  createSampleOrder,
-  createSamplePayment,
-  toCustomerUpdated,
-  type CustomerState,
-} from '@typekafka/domain';
+import { CUSTOMER_TOPIC, TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED, applyOrder, applyPayment, toCustomerUpdated, type CustomerState } from '@typekafka/domain';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
 import {
   buildBrokerConfig,
   createLogger,

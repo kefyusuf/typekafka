@@ -1,5 +1,5 @@
 import type { Response } from 'express';
-import type { TelemetryEvent } from '@typekafka/domain';
+import type { TelemetryEvent } from '@typekafka/domain/telemetry';
 
 export interface SseHubOptions {
   /** Max simultaneous SSE clients; `add` rejects beyond this. Default 100. */

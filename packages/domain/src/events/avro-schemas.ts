@@ -20,6 +20,8 @@ const orderCreatedAvroSchema = {
     { name: 'occurredAt', type: 'string' },
     { name: 'orderId', type: 'string' },
     { name: 'customerId', type: 'string' },
+    { name: 'currency', type: 'string', default: 'USD' },
+    { name: 'schemaVersion', type: 'int', default: 1 },
     {
       name: 'items',
       type: {
@@ -50,13 +52,20 @@ const paymentCompletedAvroSchema = {
     { name: 'occurredAt', type: 'string' },
     { name: 'orderId', type: 'string' },
     { name: 'paymentId', type: 'string' },
+    { name: 'customerId', type: 'string', default: '' },
+    { name: 'currency', type: 'string', default: 'USD' },
+    { name: 'schemaVersion', type: 'int', default: 1 },
     { name: 'amountCents', type: 'long' },
     {
       name: 'method',
       type: {
         type: 'enum',
         name: 'PaymentMethod',
-        symbols: ['card', 'bank_transfer', 'wallet'],
+        // UNKNOWN + default lets future payment-method symbols be added
+        // without breaking readers built against this schema (enum
+        // evolution under BACKWARD compatibility).
+        symbols: ['card', 'bank_transfer', 'wallet', 'UNKNOWN'],
+        default: 'UNKNOWN',
       },
     },
   ],
@@ -72,6 +81,8 @@ const customerUpdatedAvroSchema = {
     { name: 'eventId', type: 'string' },
     { name: 'occurredAt', type: 'string' },
     { name: 'customerId', type: 'string' },
+    { name: 'currency', type: 'string', default: 'USD' },
+    { name: 'schemaVersion', type: 'int', default: 1 },
     { name: 'totalSpentCents', type: 'long' },
     { name: 'orderCount', type: 'int' },
     { name: 'lastOrderAt', type: 'string' },
