@@ -20,9 +20,26 @@ describe('JsonCodec', () => {
     );
   });
 
-  it('returns null for undefined values', async () => {
+  it('rejects undefined values instead of silently emitting a tombstone', async () => {
     const codec = new JsonCodec();
-    expect(await codec.serialize('t', undefined)).toBeNull();
+    await expect(codec.serialize('t', undefined)).rejects.toMatchObject({
+      name: 'MessageParseError',
+    });
+  });
+
+  it('rejects values JSON.stringify cannot encode (circular refs, BigInt)', async () => {
+    const codec = new JsonCodec();
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    await expect(codec.serialize('t', circular)).rejects.toMatchObject({
+      name: 'MessageParseError',
+    });
+    await expect(codec.serialize('t', { n: 10n })).rejects.toMatchObject({
+      name: 'MessageParseError',
+    });
+    await expect(codec.serialize('t', () => 1)).rejects.toMatchObject({
+      name: 'MessageParseError',
+    });
   });
 
   it('deserializes a JSON string back to an object', async () => {

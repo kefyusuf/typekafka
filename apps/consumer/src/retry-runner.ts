@@ -114,6 +114,7 @@ export function createRetryTopicRunner<T>(
     // --- 2. parse / validate ---
     let payload: T;
     try {
+      if (message.deserializationError) throw message.deserializationError;
       payload = config.parse(message.value, originalTopic);
     } catch (error) {
       logger.warn(

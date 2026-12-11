@@ -283,16 +283,6 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
       partitionsConsumedConcurrently:
         options.concurrency && options.concurrency > 1 ? options.concurrency : 1,
       eachMessage: async ({ topic, partition, message }) => {
-        const kafkaMessage: KafkaMessage<T> = {
-          topic,
-          partition,
-          key: keyToString(message.key),
-          value: (await this.codec.deserialize(topic, message.value)) as T,
-          headers: fromKafkaHeaders(message.headers),
-          offset: message.offset,
-          timestamp: message.timestamp,
-        };
-
         const context: ConsumeContext = {
           commit: async () => {
             if (!manualCommit) return;
@@ -306,7 +296,12 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
         // seeks back to this offset and reprocesses it — at-least-once delivery.
         // Continue the trace that crossed the Kafka boundary by parenting this
         // span on the `traceparent` header injected by the producer.
-        const parentContext = extractParentContext(kafkaMessage.headers);
+        // Deserialization runs INSIDE the span, and a failure is delivered to
+        // the handler as `deserializationError` instead of thrown: throwing
+        // here would seek back to the same offset and loop on the poison
+        // record forever, never reaching the DLQ.
+        const headers = fromKafkaHeaders(message.headers);
+        const parentContext = extractParentContext(headers);
         await withSpan(
           'consume',
           {
@@ -315,7 +310,38 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
             partition,
             offset: message.offset,
           },
-          () => handler(kafkaMessage, context),
+          async () => {
+            let value: T;
+            let deserializationError: Error | undefined;
+            try {
+              value = (await this.codec.deserialize(topic, message.value)) as T;
+            } catch (error) {
+              deserializationError =
+                error instanceof Error ? error : new Error(String(error));
+              value = message.value as T;
+              this.config.logger?.warn(
+                {
+                  topic,
+                  partition,
+                  offset: message.offset,
+                  err: deserializationError,
+                },
+                'message deserialization failed; delivering to consumer for DLQ routing',
+              );
+            }
+
+            const kafkaMessage: KafkaMessage<T> = {
+              topic,
+              partition,
+              key: keyToString(message.key),
+              value,
+              ...(deserializationError ? { deserializationError } : {}),
+              headers,
+              offset: message.offset,
+              timestamp: message.timestamp,
+            };
+            await handler(kafkaMessage, context);
+          },
           parentContext,
         );
       },

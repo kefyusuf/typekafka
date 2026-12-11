@@ -18,6 +18,29 @@ export interface DlqManagerOptions {
 }
 
 /**
+ * Make an arbitrary failed payload safe to embed in a JSON DLQ entry.
+ *
+ * - Raw bytes (a message that failed Avro deserialization) become an explicit
+ *   base64 marker object instead of Node's `{type:'Buffer',data:[...]}`
+ *   encoding or a codec error.
+ * - Values JSON cannot encode (circular refs, BigInt, `undefined`) degrade to
+ *   a descriptive string instead of failing the dead-letter write itself —
+ *   losing the DLQ record would also lose the source offset advance.
+ */
+export function toDlqSafeOriginal(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (Buffer.isBuffer(value)) {
+    return { __raw: 'base64', data: value.toString('base64') };
+  }
+  try {
+    if (JSON.stringify(value) === undefined) return String(value);
+  } catch {
+    return `[unserializable payload: ${Object.prototype.toString.call(value)}]`;
+  }
+  return value;
+}
+
+/**
  * Writes failed messages to a dead-letter topic so they are never silently
  * dropped. Keeps the original payload plus diagnostics for offline replay.
  */
@@ -51,7 +74,7 @@ export class DlqManager {
       errorType: error instanceof Error ? error.name : 'UnknownError',
       attempts,
       failedAt: new Date().toISOString(),
-      original: message.value,
+      original: toDlqSafeOriginal(message.value),
     };
 
     await this.broker.produce(this.topic, entry, {
