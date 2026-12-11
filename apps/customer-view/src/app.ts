@@ -19,6 +19,12 @@ export interface CustomerViewServerOptions {
   registry?: AppMetrics['registry'];
   /** Demo-only basic-auth (`user:password`). Off unless provided. */
   httpBasicAuth?: string;
+  /**
+   * Readiness probe source: `/readyz` returns 200 only when this returns
+   * true (compacted-topic replay caught up). Defaults to always-ready for
+   * embedders/tests that manage replay themselves.
+   */
+  ready?: () => boolean;
 }
 
 export interface CustomerViewServer {
@@ -31,7 +37,7 @@ const MAX_PAGE_LIMIT = 1000;
 export function createCustomerViewServer(
   options: CustomerViewServerOptions,
 ): CustomerViewServer {
-  const { broker, logger, store, registry, httpBasicAuth } = options;
+  const { broker, logger, store, registry, httpBasicAuth, ready } = options;
 
   const app = express();
   app.disable('x-powered-by');
@@ -39,9 +45,25 @@ export function createCustomerViewServer(
   // express.json() was dead weight.
   app.use(securityHeadersMiddleware());
 
-  // Health probe stays open (no auth) so orchestrators can probe it.
+  // Liveness probe stays open (no auth) so orchestrators can probe it.
+  // `/health` is retained for the existing compose healthcheck.
   app.get('/health', (_req, res) => {
     res.json({ ok: true });
+  });
+  app.get('/healthz', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Readiness: 503 until the compacted-topic replay has caught up to the
+  // end offsets captured at startup (otherwise clients see misleading 404s
+  // for customers that exist but have not been replayed yet).
+  app.get('/readyz', (_req, res) => {
+    const isReady = ready ? ready() : true;
+    if (!isReady) {
+      res.status(503).json({ ready: false });
+      return;
+    }
+    res.json({ ready: true });
   });
 
   // Gate every other route with optional basic-auth. When httpBasicAuth is
@@ -97,7 +119,12 @@ export function createCustomerViewServer(
       res.status(500).json({ error: 'Failed to delete customer' });
       return;
     }
-    store.delete(customerId);
+    // No local eviction here: the read model converges when the tombstone is
+    // consumed back through the changelog. Deleting locally raced with
+    // in-flight consumer updates (an older record arriving after the delete
+    // resurrected the customer) — single-writer-through-the-topic is the
+    // correct KTable semantics. GETs are therefore eventually consistent
+    // for deletes (typically tens of ms on the local stack).
     res.status(204).end();
   });
 

@@ -13,6 +13,7 @@ export const RETRY_TOPIC = 'orders.retry';
 export type { OrderCreated, OrderItem } from './order-created.js';
 export type { PaymentCompleted } from './payment-completed.js';
 export type { CustomerUpdated } from './customer-updated.js';
+export { CustomerUpdatedSchema } from './customer-updated.js';
 
 export { TELEMETRY_TOPIC, TelemetryEventSchema } from './telemetry.js';
 export type { TelemetryEvent, TelemetryEventType } from './telemetry.js';

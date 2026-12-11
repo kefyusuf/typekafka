@@ -185,7 +185,7 @@ describe('customer view server', () => {
     expect(s.store.get('CUST-7')).toBeDefined();
   });
 
-  it('DELETE /customers/:id produces a tombstone and evicts the key', async () => {
+  it('DELETE /customers/:id produces a tombstone; eviction happens on consume-back', async () => {
     const s = await setup();
     running.push(s);
     s.store.apply(message('CUST-7', sampleCustomer('CUST-7')));
@@ -195,7 +195,33 @@ describe('customer view server', () => {
     });
     expect(res.status).toBe(204);
     expect(s.produce).toHaveBeenCalledWith(CUSTOMER_TOPIC, null, { key: 'CUST-7' });
+    // No dual-write race: the local read model still holds the record until
+    // the tombstone is consumed back through the changelog.
+    expect(s.store.get('CUST-7')).toBeDefined();
+
+    s.store.apply(message('CUST-7', null));
     expect(s.store.get('CUST-7')).toBeUndefined();
+  });
+
+  it('GET /readyz gates on replay readiness while /healthz stays 200', async () => {
+    const { broker, produce } = createMockBroker();
+    const store = new CustomerStore();
+    let ready = false;
+    const ws = createCustomerViewServer({ broker, logger, store, ready: () => ready });
+    const { port, close } = await ws.start(0);
+    running.push({ ws, port, broker, produce, store, close });
+
+    const notReady = await fetch(`http://127.0.0.1:${port}/readyz`);
+    expect(notReady.status).toBe(503);
+    expect(await notReady.json()).toEqual({ ready: false });
+
+    const live = await fetch(`http://127.0.0.1:${port}/healthz`);
+    expect(live.status).toBe(200);
+
+    ready = true;
+    const isReady = await fetch(`http://127.0.0.1:${port}/readyz`);
+    expect(isReady.status).toBe(200);
+    expect(await isReady.json()).toEqual({ ready: true });
   });
 
   it('start/close lifecycle is idempotent', async () => {

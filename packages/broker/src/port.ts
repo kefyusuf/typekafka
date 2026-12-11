@@ -32,6 +32,14 @@ export interface IMessageBroker {
   createTopics(topics: TopicConfig[]): Promise<void>;
   listTopics(): Promise<string[]>;
 
+  /**
+   * High-watermark (end) offset per partition for a topic, as decimal
+   * strings. Used by replay consumers (e.g. customer-view) to know when
+   * they have caught up to the end of the topic at startup. Optional for
+   * custom port implementations.
+   */
+  fetchPartitionEndOffsets?(topic: string): Promise<Map<number, string>>;
+
   produce<T>(
     topic: string,
     value: T,

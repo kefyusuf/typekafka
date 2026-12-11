@@ -124,6 +124,19 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
     return [...this.topics.keys()];
   }
 
+  async fetchPartitionEndOffsets(topic: string): Promise<Map<number, string>> {
+    await this.ensureReady();
+    const meta = this.topics.get(topic);
+    if (!meta) {
+      throw new BrokerStateError(`Topic "${topic}" does not exist. Create it first.`);
+    }
+    const ends = new Map<number, string>();
+    for (let partition = 0; partition < meta.partitions; partition++) {
+      ends.set(partition, String(this.nextOffsets.get(`${topic}|${partition}`) ?? 0));
+    }
+    return ends;
+  }
+
   async produce<T>(
     topic: string,
     value: T,

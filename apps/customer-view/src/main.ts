@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createBroker, type IMessageBroker } from '@typekafka/broker';
 import {
   CUSTOMER_TOPIC,
@@ -18,6 +19,7 @@ import {
   type AppLogger,
 } from '@typekafka/infra';
 import { createCustomerViewServer } from './app.js';
+import { createCustomerChangeHandler, ReplayProgress } from './change-handler.js';
 import { CustomerStore } from './customer-store.js';
 
 /** Number of demo customers seeded into the compacted customer view. */
@@ -49,35 +51,58 @@ async function main(): Promise<void> {
     },
   ]);
 
-  const store = new CustomerStore();
-
-  await broker.consume<CustomerUpdated | null>(
-    [CUSTOMER_TOPIC],
-    async (message) => {
-      metrics.messagesConsumed.labels({ topic: message.topic }).inc();
-      const startedAt = performance.now();
-      try {
-        store.apply(message);
-      } finally {
-        metrics.handlerDurationSeconds
-          .labels({ topic: message.topic })
-          .observe((performance.now() - startedAt) / 1000);
-      }
-      logger.debug(
-        { customerId: message.key, value: message.value },
-        'customer view applied changelog record',
-      );
-    },
-    { groupId: config.customerViewGroupId, fromBeginning: true, manualCommit: false },
-  );
-
   // In-memory driver is single-process by design: the view self-generates a
   // sample changelog so the KTable read model is visible end to end. With
   // BROKER_DRIVER=confluent, records come from the standalone producer/web
-  // service via the compaction topic instead.
+  // service via the compaction topic instead. Produced BEFORE the end-offset
+  // snapshot below so readiness waits for the demo replay too.
   if (config.driver === 'in-memory') {
     await produceDemoWorkload(broker, logger);
   }
+
+  // Snapshot topic end offsets: readiness flips only once the replay has
+  // consumed up to these watermarks on every partition.
+  let endOffsets = new Map<number, string>();
+  try {
+    endOffsets = (await broker.fetchPartitionEndOffsets?.(CUSTOMER_TOPIC)) ?? new Map();
+  } catch (error) {
+    // Degraded: replay still happens; readiness reports ready immediately.
+    // Loud log so the condition is visible in operations.
+    logger.error(
+      { err: error },
+      'failed to snapshot customers end offsets; readiness will report ready without replay gating',
+    );
+  }
+  const progress = new ReplayProgress(endOffsets);
+
+  const store = new CustomerStore();
+
+  // EPHEMERAL group per process start: a fresh group has no committed
+  // offsets, so fromBeginning replays the FULL compacted topic on every
+  // restart and the in-memory read model is rebuilt completely. (The old
+  // static group resumed from committed tail offsets and permanently lost
+  // all previously-consumed customers on restart.)
+  const ephemeralGroupId = `${config.customerViewGroupId}-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+  await broker.consume<CustomerUpdated | null>(
+    [CUSTOMER_TOPIC],
+    createCustomerChangeHandler({
+      store,
+      logger,
+      progress,
+      afterRecord: (message, durationMs) => {
+        metrics.messagesConsumed.labels({ topic: message.topic }).inc();
+        metrics.handlerDurationSeconds
+          .labels({ topic: message.topic })
+          .observe(durationMs / 1000);
+        logger.debug(
+          { customerId: message.key, value: message.value },
+          'customer view applied changelog record',
+        );
+      },
+    }),
+    { groupId: ephemeralGroupId, fromBeginning: true, manualCommit: true },
+  );
 
   const server = createCustomerViewServer({
     broker,
@@ -85,6 +110,7 @@ async function main(): Promise<void> {
     store,
     registry: metrics.registry,
     httpBasicAuth: config.httpBasicAuth,
+    ready: () => progress.caughtUp,
   });
   const { close } = await server.start(port);
   logger.info({ port }, 'customer view listening');
