@@ -3,20 +3,42 @@ import { z } from 'zod';
 const nonEmpty = (label: string) =>
   z.string().trim().min(1, `${label} is required`);
 
+/** TCP port must be in the bindable range (0 and >65535 are never valid here). */
+const tcpPort = (label: string) =>
+  z.coerce.number().int(`${label} must be an integer`).min(1, `${label} must be >= 1`).max(65535, `${label} must be <= 65535`);
+
+/** Empty (feature off) or a syntactically valid URL. */
+const optionalUrl = (label: string) =>
+  z
+    .string()
+    .trim()
+    .refine((v) => v === '' || (() => { try { new URL(v); return true; } catch { return false; } })(), {
+      message: `${label} must be empty or a valid URL`,
+    })
+    .default('');
+
 export const BrokerEnvSchema = z.object({
   BROKER_DRIVER: z.enum(['in-memory', 'confluent']).default('in-memory'),
-  BROKER_BROKERS: z.string().default('kafka:9092'),
+  BROKER_BROKERS: z
+    .string()
+    .refine(
+      (v) => v.split(',').map((s) => s.trim()).filter(Boolean).length > 0,
+      { message: 'BROKER_BROKERS must list at least one broker host:port' },
+    )
+    .default('kafka:9092'),
   BROKER_CLIENT_ID: nonEmpty('BROKER_CLIENT_ID').default('typekafka-demo'),
   BROKER_SASL_USERNAME: z.string().optional(),
   BROKER_SASL_PASSWORD: z.string().optional(),
+  // Optional (no default): present-but-credential-less is a config error
+  // caught in loadConfig; absent + credentials present means PLAIN.
   BROKER_SASL_MECHANISM: z
     .enum(['PLAIN', 'SCRAM-SHA-256', 'SCRAM-SHA-512'])
-    .default('PLAIN'),
+    .optional(),
   BROKER_SSL_CA_PATH: z.string().default(''),
   BROKER_SSL_CERT_PATH: z.string().default(''),
   BROKER_SSL_KEY_PATH: z.string().default(''),
   BROKER_SSL_KEY_PASSWORD: z.string().default(''),
-  SCHEMA_REGISTRY_URL: z.string().default(''),
+  SCHEMA_REGISTRY_URL: optionalUrl('SCHEMA_REGISTRY_URL'),
   BROKER_MEMORY_AUTO_COMMIT: z
     .enum(['true', 'false'])
     .default('true')
@@ -29,18 +51,20 @@ export const BrokerEnvSchema = z.object({
   LOG_LEVEL: z
     .enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal'])
     .default('info'),
-  WEB_PORT: z.coerce.number().int().positive().default(3000),
+  WEB_PORT: tcpPort('WEB_PORT').default(3000),
   TELEMETRY_GROUP_ID: z.string().trim().min(1).default('web-telemetry'),
-  SERVICE_NAME: z.string().trim().default('typekafka'),
-  CUSTOMER_VIEW_PORT: z.coerce.number().int().positive().default(3001),
+  SERVICE_NAME: nonEmpty('SERVICE_NAME').default('typekafka'),
+  CUSTOMER_VIEW_PORT: tcpPort('CUSTOMER_VIEW_PORT').default(3001),
   CUSTOMER_VIEW_GROUP_ID: z.string().trim().min(1).default('customer-view'),
-  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().default(''),
+  OTEL_EXPORTER_OTLP_ENDPOINT: optionalUrl('OTEL_EXPORTER_OTLP_ENDPOINT'),
   OTEL_SERVICE_NAME: z.string().default(''),
   METRICS_PORT: z
     .string()
-    .refine((v) => v === '' || /^[1-9]\d*$/.test(v), {
-      message: 'METRICS_PORT must be empty or a positive integer',
-    })
+    .trim()
+    .refine(
+      (v) => v === '' || (/^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 65535),
+      { message: 'METRICS_PORT must be empty or an integer in 1..65535' },
+    )
     .default(''),
   // OPTIONAL demo-only HTTP basic-auth for the app UIs and /metrics surfaces.
   // Format "user:password" in plain text. OFF unless set. For production,
@@ -85,6 +109,40 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
 
   const e = parsed.data;
+
+  // Cross-field fail-fast: partial security configs must never silently
+  // downgrade (e.g. username without password used to become plaintext).
+  const problems: string[] = [];
+  const hasSaslUser = Boolean(e.BROKER_SASL_USERNAME);
+  const hasSaslPass = Boolean(e.BROKER_SASL_PASSWORD);
+  if (hasSaslUser !== hasSaslPass) {
+    problems.push(
+      hasSaslUser
+        ? 'BROKER_SASL_USERNAME is set but BROKER_SASL_PASSWORD is missing (partial SASL config would silently downgrade to plaintext)'
+        : 'BROKER_SASL_PASSWORD is set but BROKER_SASL_USERNAME is missing (partial SASL config would silently downgrade to plaintext)',
+    );
+  }
+  if (e.BROKER_SASL_MECHANISM && !hasSaslUser && !hasSaslPass) {
+    problems.push('BROKER_SASL_MECHANISM is set without BROKER_SASL_USERNAME/BROKER_SASL_PASSWORD');
+  }
+  const hasCert = Boolean(e.BROKER_SSL_CERT_PATH);
+  const hasKey = Boolean(e.BROKER_SSL_KEY_PATH);
+  if (hasCert !== hasKey) {
+    problems.push(
+      hasCert
+        ? 'BROKER_SSL_CERT_PATH is set but BROKER_SSL_KEY_PATH is missing (mTLS requires both cert and key)'
+        : 'BROKER_SSL_KEY_PATH is set but BROKER_SSL_CERT_PATH is missing (mTLS requires both cert and key)',
+    );
+  }
+  if (e.BROKER_SSL_KEY_PASSWORD && !hasKey) {
+    problems.push('BROKER_SSL_KEY_PASSWORD is set without BROKER_SSL_KEY_PATH');
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `Invalid environment configuration:\n${problems.map((p) => `  - ${p}`).join('\n')}`,
+    );
+  }
+
   return {
     driver: e.BROKER_DRIVER,
     brokers: e.BROKER_BROKERS.split(',').map((s) => s.trim()).filter(Boolean),
@@ -94,7 +152,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         ? {
             username: e.BROKER_SASL_USERNAME,
             password: e.BROKER_SASL_PASSWORD,
-            mechanism: e.BROKER_SASL_MECHANISM,
+            mechanism: e.BROKER_SASL_MECHANISM ?? 'PLAIN',
           }
         : undefined,
     ssl:

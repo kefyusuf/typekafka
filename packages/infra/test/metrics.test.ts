@@ -93,6 +93,31 @@ describe('startMetricsServer', () => {
     }
   });
 
+  it('serves /healthz and /readyz probes (readyz gates on isReady)', async () => {
+    const metrics = createMetrics();
+    let ready = false;
+    const server = await startMetricsServer(0, metrics.registry, undefined, {
+      isReady: () => ready,
+    });
+
+    try {
+      const live = await fetch(`http://127.0.0.1:${server.port}/healthz`);
+      expect(live.status).toBe(200);
+      expect(await live.json()).toEqual({ ok: true });
+
+      const notReady = await fetch(`http://127.0.0.1:${server.port}/readyz`);
+      expect(notReady.status).toBe(503);
+      expect(await notReady.json()).toEqual({ ready: false });
+
+      ready = true;
+      const isReadyRes = await fetch(`http://127.0.0.1:${server.port}/readyz`);
+      expect(isReadyRes.status).toBe(200);
+      expect(await isReadyRes.json()).toEqual({ ready: true });
+    } finally {
+      await server.close();
+    }
+  });
+
   it('stops accepting connections after close()', async () => {
     const metrics = createMetrics();
     const server = await startMetricsServer(0, metrics.registry);

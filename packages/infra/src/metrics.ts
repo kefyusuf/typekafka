@@ -60,14 +60,42 @@ export function createMetrics(): AppMetrics {
   };
 }
 
+export interface MetricsServerProbes {
+  /** Readiness source for /readyz (default: always ready). */
+  isReady?: () => boolean;
+}
+
+/**
+ * Metrics/probe HTTP server. Besides `/metrics` (auth-gated when
+ * credentials are set) it serves unauthenticated liveness/readiness
+ * probes so orchestrators can poll worker-style apps (consumer/producer)
+ * that have no other HTTP surface:
+ *   GET /healthz -> 200 {ok:true}
+ *   GET /readyz  -> 200 {ready:true} or 503 {ready:false} until `isReady()`
+ */
 export async function startMetricsServer(
   port: number,
   registry: Registry,
   credentials?: string,
+  probes?: MetricsServerProbes,
 ): Promise<{ port: number; close(): Promise<void> }> {
   const server = createServer(async (req, res) => {
     applySecurityHeaders(res);
     const url = new URL(req.url ?? '/', 'http://localhost');
+
+    if (url.pathname === '/healthz') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (url.pathname === '/readyz') {
+      const ready = probes?.isReady ? probes.isReady() : true;
+      res.statusCode = ready ? 200 : 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ready }));
+      return;
+    }
     if (url.pathname !== '/metrics') {
       res.statusCode = 404;
       res.setHeader('Content-Type', 'text/plain');
@@ -77,7 +105,7 @@ export async function startMetricsServer(
 
     if (credentials && !validateBasicCredentials(req.headers['authorization'], credentials)) {
       res.statusCode = 401;
-      res.setHeader('WWW-Authenticate', 'Basic realm="typekafka"');
+      res.setHeader('WWW-Authenticate', 'Basic realm="typekafka", charset="UTF-8"');
       res.setHeader('Content-Type', 'text/plain');
       res.end('Unauthorized');
       return;

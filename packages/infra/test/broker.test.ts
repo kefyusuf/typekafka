@@ -103,13 +103,13 @@ describe('loadConfig observability envs', () => {
 
   it('rejects an invalid METRICS_PORT with a descriptive error', () => {
     expect(() => loadConfig({ METRICS_PORT: 'abc' })).toThrow(
-      /METRICS_PORT must be empty or a positive integer/,
+      /METRICS_PORT must be empty or an integer in 1\.\.65535/,
     );
   });
 
   it('rejects a non-positive METRICS_PORT', () => {
     expect(() => loadConfig({ METRICS_PORT: '-1' })).toThrow(
-      /METRICS_PORT must be empty or a positive integer/,
+      /METRICS_PORT must be empty or an integer in 1\.\.65535/,
     );
   });
 });

@@ -84,7 +84,7 @@ async function main(): Promise<void> {
   // all previously-consumed customers on restart.)
   const ephemeralGroupId = `${config.customerViewGroupId}-${process.pid}-${randomUUID().slice(0, 8)}`;
 
-  await broker.consume<CustomerUpdated | null>(
+  const consumerDisposer = await broker.consume<CustomerUpdated | null>(
     [CUSTOMER_TOPIC],
     createCustomerChangeHandler({
       store,
@@ -115,11 +115,13 @@ async function main(): Promise<void> {
   const { close } = await server.start(port);
   logger.info({ port }, 'customer view listening');
 
+  // LIFO registration: HTTP close -> consumer dispose -> broker -> tracing last.
   registerGracefulShutdown(
     [
-      { name: 'broker', shutdown: () => broker.disconnect() },
-      { name: 'customer-view-server', shutdown: () => close() },
       { name: 'tracing', shutdown: () => tracing.shutdown() },
+      { name: 'broker', shutdown: () => broker.disconnect() },
+      { name: 'customer-consumer', shutdown: () => consumerDisposer() },
+      { name: 'customer-view-server', shutdown: () => close() },
     ],
     { logger },
   );
