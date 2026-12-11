@@ -14,7 +14,7 @@
     "@typekafka/domain": "file:../../.pack/typekafka-domain-0.1.0.tgz"
   },
   "devDependencies": {
-    "@types/node": "^22.5.0",
+    "@types/node": "^26.6.11",
     "typescript": "^5.5.4",
     "vitest": "^5.1.0"
   }
