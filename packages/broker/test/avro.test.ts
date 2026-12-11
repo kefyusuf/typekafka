@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MockClient } from '@confluentinc/schemaregistry';
 import { BrokerError, MessageParseError } from '../src/errors.js';
 import { AvroCodec, createAvroCodec } from '../src/codec/avro.js';
@@ -69,6 +69,115 @@ describe('AvroCodec', () => {
     };
     const codec = new AvroCodec({ client, schemas });
     await expect(codec.init()).rejects.toBeInstanceOf(BrokerError);
+  });
+
+  it('passes tombstones (null) through serialize and deserialize untouched', async () => {
+    const codec = new AvroCodec({ client: makeClient(), schemas });
+    expect(await codec.serialize('orders.created', null)).toBeNull();
+    expect(await codec.deserialize('orders.created', null)).toBeNull();
+    expect(await codec.deserialize('orders.created', undefined)).toBeNull();
+  });
+
+  it('recovers from a transient registration failure on the next init()', async () => {
+    const client = makeClient();
+    const realRegister = client.register.bind(client);
+    let attempts = 0;
+    client.register = async (...args: Parameters<typeof client.register>) => {
+      attempts++;
+      if (attempts === 1) throw new Error('registry temporarily down');
+      return realRegister(...args);
+    };
+    const codec = new AvroCodec({ client, schemas });
+    await expect(codec.init()).rejects.toBeInstanceOf(BrokerError);
+    // The rejected promise must not be cached: a retry re-registers and works.
+    await codec.init();
+    expect(attempts).toBe(2);
+    const wire = await codec.serialize('orders.created', { orderId: 'ord_1', totalCents: 1 });
+    expect(Buffer.isBuffer(wire)).toBe(true);
+  });
+
+  it('pins BACKWARD compatibility before registering the schema', async () => {
+    const client = makeClient();
+    const order: string[] = [];
+    const realUpdate = client.updateCompatibility.bind(client);
+    const realRegister = client.register.bind(client);
+    client.updateCompatibility = async (...args: Parameters<typeof client.updateCompatibility>) => {
+      order.push('updateCompatibility');
+      return realUpdate(...args);
+    };
+    client.register = async (...args: Parameters<typeof client.register>) => {
+      order.push('register');
+      return realRegister(...args);
+    };
+    const codec = new AvroCodec({ client, schemas });
+    await codec.init();
+    expect(order).toEqual(['updateCompatibility', 'register']);
+  });
+
+  it('skips compatibility mutation when manageCompatibility is false', async () => {
+    const client = makeClient();
+    client.updateCompatibility = vi.fn(async () => {
+      throw new Error('RBAC forbids compatibility mutation');
+    }) as typeof client.updateCompatibility;
+    const codec = new AvroCodec({ client, schemas, manageCompatibility: false });
+    await codec.init();
+    expect(client.updateCompatibility).not.toHaveBeenCalled();
+    expect(await client.getLatestSchemaMetadata('orders.created-value')).toBeDefined();
+  });
+
+  it('pins each topic writer to its own registered schema id', async () => {
+    const paymentSchema = {
+      type: 'record',
+      name: 'PaymentCompleted',
+      fields: [
+        { name: 'paymentId', type: 'string' },
+        { name: 'amountCents', type: 'long' },
+      ],
+    };
+    const client = makeClient();
+    const codec = new AvroCodec({
+      client,
+      schemas: { 'orders.created': orderSchema, 'payments.completed': paymentSchema },
+    });
+    const orderWire = (await codec.serialize('orders.created', {
+      orderId: 'ord_9',
+      totalCents: 42,
+    })) as Buffer;
+    const paymentWire = (await codec.serialize('payments.completed', {
+      paymentId: 'pay_9',
+      amountCents: 42,
+    })) as Buffer;
+    // Wire format: magic byte + 4-byte big-endian schema id.
+    const orderId = orderWire.readInt32BE(1);
+    const paymentId = paymentWire.readInt32BE(1);
+    expect(orderId).not.toBe(paymentId);
+    expect(await codec.deserialize('orders.created', orderWire)).toMatchObject({
+      orderId: 'ord_9',
+    });
+    expect(await codec.deserialize('payments.completed', paymentWire)).toMatchObject({
+      paymentId: 'pay_9',
+    });
+  });
+
+  it('resolves reader defaults when decoding records written by an older schema', async () => {
+    const client = makeClient();
+    const codec = new AvroCodec({ client, schemas });
+    const wire = (await codec.serialize('orders.created', {
+      orderId: 'ord_1',
+      totalCents: 2500,
+    })) as Buffer;
+    // Rolling deploy: a newer writer schema adds `note` with a default.
+    const evolved = {
+      ...orderSchema,
+      fields: [...orderSchema.fields, { name: 'note', type: 'string', default: 'n/a' }],
+    };
+    await client.register(
+      'orders.created-value',
+      { schema: JSON.stringify(evolved), schemaType: 'AVRO' },
+      true,
+    );
+    const decoded = (await codec.deserialize('orders.created', wire)) as Record<string, unknown>;
+    expect(decoded).toMatchObject({ orderId: 'ord_1', totalCents: 2500, note: 'n/a' });
   });
 
   it('createAvroCodec builds a codec with an internal SchemaRegistryClient', async () => {

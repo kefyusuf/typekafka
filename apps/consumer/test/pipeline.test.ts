@@ -263,4 +263,76 @@ describe('consumer pipeline (parse -> retry -> DLQ -> commit)', () => {
 
     await broker.disconnect();
   });
+
+  it('routes deserialization failures straight to DLQ without invoking the handler', async () => {
+    const broker = createBroker({
+      driver: 'in-memory',
+      connection: { brokers: ['in-memory://'], clientId: 'test' },
+      memoryAutoCommit: false,
+    });
+    await broker.connect();
+    await broker.createTopics([
+      { name: TOPIC_ORDER_CREATED, numPartitions: 1 },
+      { name: DLQ_TOPIC, numPartitions: 1 },
+    ]);
+
+    const dlq = new DlqManager(broker);
+    await dlq.ensureTopic();
+
+    const handled: string[] = [];
+    const deadLettered: KafkaMessage[] = [];
+    await broker.consume([DLQ_TOPIC], (message, ctx) => {
+      deadLettered.push(message);
+      return ctx.commit();
+    });
+
+    const runner = createHandlerRunner(
+      broker,
+      dlq,
+      {
+        parse: (value) => parseEvent('orders.created', value),
+        handler: async (order: OrderCreated) => {
+          handled.push(order.orderId);
+        },
+        attempts: 2,
+        baseDelayMs: 1,
+      },
+      noopLogger,
+    );
+
+    // Simulate what the Confluent adapter now delivers for corrupt bytes:
+    // raw payload as value plus the codec error attached to the envelope.
+    const raw = Buffer.from([0x00, 0xff, 0x01]);
+    let committed = false;
+    await runner(
+      {
+        topic: TOPIC_ORDER_CREATED,
+        key: 'ORD-BAD',
+        value: raw,
+        deserializationError: new Error('avro deserialization failed'),
+        partition: 0,
+        offset: '5',
+        timestamp: new Date().toISOString(),
+      },
+      {
+        commit: async () => {
+          committed = true;
+        },
+      },
+    );
+
+    await sleep(20);
+
+    expect(handled).toEqual([]);
+    expect(committed).toBe(true);
+    expect(deadLettered).toHaveLength(1);
+    const entry = deadLettered[0]!.value as {
+      error: string;
+      original: { __raw?: string; data?: string };
+    };
+    expect(entry.error).toBe('avro deserialization failed');
+    expect(entry.original).toEqual({ __raw: 'base64', data: raw.toString('base64') });
+
+    await broker.disconnect();
+  });
 });

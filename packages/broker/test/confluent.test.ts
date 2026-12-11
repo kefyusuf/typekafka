@@ -494,6 +494,57 @@ describe('ConfluentKafkaAdapter', () => {
     await dispose();
   });
 
+  it('delivers deserialization failures to the handler instead of looping on the poison offset', async () => {
+    const consumer = fakeConsumer();
+    mocks.consumerCreate.mockReturnValue(consumer);
+
+    const corrupt = Buffer.from([0x00, 0xff, 0xfe, 0x01]);
+    const failingCodec = {
+      kind: 'avro' as const,
+      serialize: vi.fn(async () => corrupt),
+      deserialize: vi.fn(async () => {
+        throw new Error('avro deserialization failed');
+      }),
+    };
+    const broker = makeBroker({ codec: failingCodec });
+    await broker.connect();
+
+    let received: { value: unknown; deserializationError?: Error } | undefined;
+    const dispose = await broker.consume(
+      ['orders.created'],
+      async (message, context) => {
+        received = message;
+        await context.commit();
+      },
+      { groupId: 'g', manualCommit: true },
+    );
+
+    const [runConfig] = consumer.run.mock.calls[0] ?? [];
+    // Must resolve (not throw): throwing out of eachMessage would seek back
+    // to this offset and retry the poison record forever.
+    await expect(
+      runConfig.eachMessage({
+        topic: 'orders.created',
+        partition: 0,
+        message: {
+          key: null,
+          value: corrupt,
+          headers: undefined,
+          offset: '3',
+          timestamp: '1',
+        },
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(received?.deserializationError?.message).toBe('avro deserialization failed');
+    expect(received?.value).toBe(corrupt);
+    expect(consumer.commitOffsets).toHaveBeenCalledWith([
+      { topic: 'orders.created', partition: 0, offset: '4' },
+    ]);
+
+    await dispose();
+  });
+
   it('auto-commits when manualCommit is disabled (commit is a no-op)', async () => {
     const consumer = fakeConsumer();
     mocks.consumerCreate.mockReturnValue(consumer);

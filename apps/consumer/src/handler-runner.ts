@@ -78,6 +78,10 @@ export function createHandlerRunner<T>(
     // --- 1. parse / validate ---
     let payload: T;
     try {
+      // A codec-level failure (e.g. corrupt Avro bytes) is surfaced on the
+      // envelope by the adapter; route it through the same DLQ path as a
+      // schema validation failure instead of feeding raw bytes to Zod.
+      if (message.deserializationError) throw message.deserializationError;
       payload = config.parse(message.value);
     } catch (error) {
       logger.warn(

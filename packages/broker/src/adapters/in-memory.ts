@@ -203,10 +203,23 @@ export class InMemoryBrokerAdapter implements IMessageBroker {
   }
 
   private async dispatch(record: StoredRecord, subscription: Subscription): Promise<void> {
+    // Mirror the Confluent adapter: a deserialization failure is delivered to
+    // the handler (tagged with `deserializationError`, raw payload as value)
+    // so the consumer pipeline can DLQ it instead of losing the record here.
+    let value: unknown;
+    let deserializationError: Error | undefined;
+    try {
+      value = await this.codec.deserialize(record.topic, record.value);
+    } catch (error) {
+      deserializationError = error instanceof Error ? error : new Error(String(error));
+      value = record.value;
+    }
+
     const message: KafkaMessage<unknown> = {
       topic: record.topic,
       key: record.key,
-      value: await this.codec.deserialize(record.topic, record.value),
+      value,
+      ...(deserializationError ? { deserializationError } : {}),
       headers: record.headers,
       partition: record.partition,
       offset: String(record.offset),

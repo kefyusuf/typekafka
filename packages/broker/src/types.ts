@@ -6,7 +6,21 @@
 export interface KafkaMessage<T = unknown> {
   topic: string;
   key: string | null;
+  /**
+   * The deserialized value.
+   *
+   * When `deserializationError` is set this holds the *raw* broker payload
+   * (Buffer/string) instead of a decoded `T` — handlers must check the error
+   * first (the consumer pipeline routes such messages straight to the DLQ).
+   */
   value: T;
+  /**
+   * Set when the codec failed to deserialize the raw payload (e.g. corrupt
+   * Avro bytes). Adapters deliver such poison messages to the handler with
+   * this error attached instead of throwing out of the consume loop, where
+   * the driver would seek back and retry the same offset forever.
+   */
+  deserializationError?: Error;
   headers?: Record<string, string | string[]>;
   partition: number;
   offset: string;
