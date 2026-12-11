@@ -16,7 +16,7 @@ Schema Registry fixes that by storing a **versioned schema per subject** and enf
 
 ## What you need
 
-- The **separate** `@confluentinc/schemaregistry` npm package (`@confluentinc/schemaregistry@^1.10.0`) — Confluent removed the registry client from the driver package, so it lives on its own and stays a pure-JS dependency.
+- The **separate** `@confluentinc/schemaregistry` npm package — an **optional peer dependency** of `@typekafka/broker` since the package restructure, imported only via the `@typekafka/broker/avro` subpath, so JSON-only consumers never install it (or its Azure/GCP identity chains).
 - The **Docker `schema-registry` profile** in `docker-compose.yml`, which runs `confluentinc/cp-schema-registry:7.7.0` on `:8081` alongside Kafka. The base stack keeps working without it.
 
 ## How it fits together
