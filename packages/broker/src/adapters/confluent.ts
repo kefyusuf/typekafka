@@ -101,6 +101,29 @@ function toBrokerLogger(logger?: BrokerLogger): KafkaJS.Logger | undefined {
   return bridge;
 }
 
+const FATAL_TX_HINTS = [
+  'ProducerFenced',
+  'producer fenced',
+  'ERR__FATAL',
+  'InvalidTxnState',
+  'invalid transaction state',
+  'transaction coordinator',
+] as const;
+
+/** True for errors that leave the transactional producer unusable (fencing/fatal). */
+function isFatalTxError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? `${error.name}: ${error.message}`
+      : String(error);
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code: unknown }).code)
+      : '';
+  const haystack = `${code} ${message}`;
+  return FATAL_TX_HINTS.some((hint) => haystack.includes(hint));
+}
+
 function toBrokerError(context: string, error: unknown): BrokerError {
   if (error instanceof BrokerError) return error;
   const message = error instanceof Error ? error.message : String(error);
@@ -126,6 +149,9 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
   private adminConnected = false;
   private consumers = new Set<ConsumerHandle>();
   private connected = false;
+  /** Tail of the transaction-slot queue: only one active tx per adapter. */
+  private txQueueTail: Promise<void> = Promise.resolve();
+  private activeTxRelease?: () => void;
 
   private readonly codec: MessageCodec;
 
@@ -145,6 +171,11 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
   }
 
   async disconnect(): Promise<void> {
+    // Release any in-flight transaction slot so a reconnect cannot deadlock
+    // on a gate whose holder was torn down underneath it.
+    this.activeTxRelease?.();
+    this.activeTxRelease = undefined;
+
     const handles = [...this.consumers];
     this.consumers.clear();
 
@@ -361,51 +392,137 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     return this.consume(topics, handler, { ...options, fromBeginning: false });
   }
 
-  async beginTransaction(_options?: TransactionOptions): Promise<MessageTransaction> {
+  /**
+   * Transactions are serialized per adapter: a second `beginTransaction()`
+   * waits until the active transaction commits or aborts. The transactional
+   * producer allows only one in-flight transaction, so concurrent begins
+   * would otherwise corrupt each other's state. `options.timeoutMs`, when
+   * given, auto-aborts a transaction that is neither committed nor aborted
+   * within the budget (and releases the slot).
+   */
+  async beginTransaction(options?: TransactionOptions): Promise<MessageTransaction> {
+    const release = await this.acquireTransactionSlot();
+    this.activeTxRelease = release;
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      if (this.activeTxRelease === release) this.activeTxRelease = undefined;
+      release();
+    };
+
     try {
       const producer = await this.getTransactionalProducer();
       const tx = await producer.transaction();
-      return {
-        produce: async <T>(topic: string, value: T, options: ProduceOptions = {}) => {
-          try {
-            const [record] = await tx.send({
-              topic,
-              messages: [
-                {
-                  value: await this.codec.serialize(topic, value),
-                  key: options.key ?? null,
-                  headers: toKafkaHeaders(injectTraceContext(options.headers)),
-                  partition: options.partition,
-                },
-              ],
-            });
-            if (!record) {
-              throw new BrokerError(
-                `transaction produce to "${topic}" failed: no metadata returned`,
-              );
-            }
 
-            // Mirrors `produce`: the driver's KafkaJS facade reports the
-            // produced offset in `baseOffset`.
-            return {
-              topic: record.topicName,
-              partition: record.partition,
-              offset: record.baseOffset?.toString() ?? record.offset ?? '',
-            };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (options?.timeoutMs !== undefined && options.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          void tx
+            .abort()
+            .catch(() => {})
+            .finally(() => settle());
+        }, options.timeoutMs);
+        timer.unref?.();
+      }
+      const clearTimer = (): void => {
+        if (timer) clearTimeout(timer);
+      };
+
+      return {
+        produce: async <T>(topic: string, value: T, produceOptions: ProduceOptions = {}) => {
+          try {
+            return await withSpan(
+              'produce',
+              {
+                'messaging.system': 'kafka',
+                'messaging.destination': topic,
+                'messaging.transactional': true,
+              },
+              async () => {
+                const [record] = await tx.send({
+                  topic,
+                  messages: [
+                    {
+                      value: await this.codec.serialize(topic, value),
+                      key: produceOptions.key ?? null,
+                      headers: toKafkaHeaders(injectTraceContext(produceOptions.headers)),
+                      partition: produceOptions.partition,
+                    },
+                  ],
+                });
+                if (!record) {
+                  throw new BrokerError(
+                    `transaction produce to "${topic}" failed: no metadata returned`,
+                  );
+                }
+
+                // Mirrors `produce`: the driver's KafkaJS facade reports the
+                // produced offset in `baseOffset`.
+                return {
+                  topic: record.topicName,
+                  partition: record.partition,
+                  offset: record.baseOffset?.toString() ?? record.offset ?? '',
+                };
+              },
+            );
           } catch (error) {
+            await this.resetTxProducerIfFatal(error);
             throw toBrokerError(`transaction produce to "${topic}" failed`, error);
           }
         },
         commit: async () => {
-          await tx.commit();
+          try {
+            await tx.commit();
+          } catch (error) {
+            await this.resetTxProducerIfFatal(error);
+            throw toBrokerError('transaction commit failed', error);
+          } finally {
+            clearTimer();
+            settle();
+          }
         },
         abort: async () => {
-          await tx.abort();
+          try {
+            await tx.abort();
+          } catch (error) {
+            await this.resetTxProducerIfFatal(error);
+            throw toBrokerError('transaction abort failed', error);
+          } finally {
+            clearTimer();
+            settle();
+          }
         },
       };
     } catch (error) {
+      settle();
       throw toBrokerError('beginTransaction failed', error);
     }
+  }
+
+  private async acquireTransactionSlot(): Promise<() => void> {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const previous = this.txQueueTail;
+    this.txQueueTail = previous.then(() => gate);
+    await previous;
+    return release;
+  }
+
+  /**
+   * Fatal transactional errors (producer fencing, librdkafka fatal state,
+   * invalid transaction state) leave the transactional producer unusable;
+   * drop it so the next `getTransactionalProducer()` recreates a fresh one
+   * instead of failing every subsequent transaction forever.
+   */
+  private async resetTxProducerIfFatal(error: unknown): Promise<void> {
+    if (!isFatalTxError(error)) return;
+    const producer = this.txProducer;
+    this.txProducer = undefined;
+    this.txProducerConnected = false;
+    if (producer) await producer.disconnect().catch(() => {});
   }
 
   private async getProducer(): Promise<KafkaJS.Producer> {
