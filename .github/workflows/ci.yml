@@ -56,6 +56,9 @@ jobs:
       - name: Test (unit, no Docker)
         run: npm test
 
+      - name: Test with coverage (thresholds enforced)
+        run: npm run test:coverage
+
       # GitHub-hosted runners ship with Docker, so the Testcontainers-based
       # real-Kafka integration suite runs here too; REQUIRE_DOCKER=true
       # (job env above) fails the job if Docker is unavailable instead of

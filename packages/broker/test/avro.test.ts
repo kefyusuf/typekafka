@@ -14,7 +14,7 @@ const orderSchema = {
 
 const schemas = { 'orders.created': orderSchema };
 
-const makeClient = () => new MockClient({});
+const makeClient = () => new MockClient({ baseURLs: ['http://localhost:8081'] });
 
 describe('AvroCodec', () => {
   it('registers every curated schema and pins BACKWARD compatibility', async () => {

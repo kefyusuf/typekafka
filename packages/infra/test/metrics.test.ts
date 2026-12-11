@@ -74,6 +74,35 @@ describe('createMetrics', () => {
 });
 
 describe('startMetricsServer', () => {
+  it('records idempotency skips in the exported counter', async () => {
+    const metrics = createMetrics();
+    metrics.idempotencySkipped.labels({ topic: 'orders.created' }).inc();
+    metrics.idempotencySkipped.labels({ topic: 'orders.created' }).inc();
+    metrics.idempotencySkipped.labels({ topic: 'payments.completed' }).inc();
+
+    const output = await metrics.registry.metrics();
+    expect(output).toContain('nodejs_kafka_idempotency_skipped_total{topic="orders.created"} 2');
+    expect(output).toContain('nodejs_kafka_idempotency_skipped_total{topic="payments.completed"} 1');
+  });
+
+  it('gates /metrics behind basic auth when credentials are configured', async () => {
+    const metrics = createMetrics();
+    const server = await startMetricsServer(0, metrics.registry, 'alice:secret');
+    try {
+      const unauthenticated = await fetch(`http://127.0.0.1:${server.port}/metrics`);
+      expect(unauthenticated.status).toBe(401);
+
+      const authenticated = await fetch(`http://127.0.0.1:${server.port}/metrics`, {
+        headers: {
+          authorization: `Basic ${Buffer.from('alice:secret').toString('base64')}`,
+        },
+      });
+      expect(authenticated.status).toBe(200);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('serves the registry at /metrics', async () => {
     const metrics = createMetrics();
     metrics.messagesProduced.labels({ topic: 'orders.created' }).inc();

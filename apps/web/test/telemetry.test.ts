@@ -28,7 +28,7 @@ describe('makeProducedHook', () => {
     });
 
     expect(emit).toHaveBeenCalledTimes(1);
-    expect(emit.mock.calls[0]?.[0]).toMatchObject({
+    expect((emit.mock.calls as unknown[][])[0]?.[0]).toMatchObject({
       type: 'produced',
       eventId: 'e1',
       orderId: 'ORD-1',

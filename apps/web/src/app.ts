@@ -105,7 +105,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     app.get('/metrics', metricsMiddleware(registry));
   }
 
-  app.post('/api/orders', async (req, res) => {
+  app.post('/api/orders', (req, res) => {
     const parsed = CreateOrderBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       const fields = parsed.error.issues.map((i) => i.path.join('.') || 'body').join(', ');
@@ -194,7 +194,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
       try {
         consumer = await broker.consume(
           [TELEMETRY_TOPIC],
-          async (message) => {
+          (message) => {
             const parsed = TelemetryEventSchema.safeParse(message.value);
             if (parsed.success) hub.broadcast(parsed.data);
           },
