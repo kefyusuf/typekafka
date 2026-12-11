@@ -29,7 +29,7 @@ apps/producer  ── CustomerUpdated (key = customerId) ──►  customers  (
 ```
 
 - **Write side (producer)** — `apps/producer` keeps a per-customer aggregate in memory as it publishes order + payment events. After each event it emits a full-state `CustomerUpdated` record, keyed by `customerId`, to the `customers` topic. The changelog is **idempotent**: because every record carries the complete state, replaying or duplicating it converges to the same snapshot — latest record per key wins.
-- **Read side (`customer-view`)** — `apps/customer-view` consumes `customers` in the `customer-view` consumer group with `fromBeginning: true` and applies every record to an in-memory `Map` (`CustomerStore`). On startup it replays the changelog from the earliest offset and rebuilds the snapshot; on restart it just replays again. This is the Node approach to a KTable: the topic is the source of truth, the `Map` is a disposable cache.
+- **Read side (`customer-view`)** — `apps/customer-view` consumes `customers` with an **ephemeral per-process group id** and manual commit, applying every record to an in-memory `Map` (`CustomerStore`). On every start it replays the changelog from offset 0 and rebuilds the snapshot, reporting `/readyz` readiness only once replay catches up to the end offsets captured at startup. (A static group id would resume from committed tail offsets into an empty store and permanently lose the view on restart.) This is the Node approach to a KTable: the topic is the source of truth, the `Map` is a disposable cache.
 - **Driver symmetry** — with the `confluent` driver the broker performs real log compaction and delivers real tombstones. With the `in-memory` driver, compaction is **simulated**: latest record per key wins and `null` values are stored as deletes, so the same application code behaves identically without a Kafka broker.
 
 ## Aggregation semantics
@@ -48,8 +48,8 @@ A `null` value on a keyed topic is the standard Kafka delete signal. Here it flo
 
 - **Codec** — `JsonCodec.serialize(null)` returns `null` (one line in `packages/broker/src/codec/json.ts`). Previously a `null` payload became the string `'null'`; now it passes through so the confluent driver sends a real Kafka tombstone and the in-memory driver stores/returns `null` (simulated compaction).
 - **Read model** — `CustomerStore.apply` treats a record with a `null` value as a tombstone and **deletes the key** from the `Map`.
-- **Write-through delete** — `DELETE /customers/:id` on the REST API first publishes a tombstone (a `null`-value record keyed by `customerId`) to `customers`, then removes the key from the local store. The delete is thus durable in the changelog, and any future consumer replays it.
-- **Schema Registry note** — with `SCHEMA_REGISTRY_URL` set, `customers` still works: `AvroCodec` falls back to the `JsonCodec` for topics without an Avro schema, and `customers` has no Avro schema (its payload is `CustomerUpdated` JSON, exactly like the codec default).
+- **Delete via the topic (single writer)** — `DELETE /customers/:id` on the REST API only publishes a tombstone (a `null`-value record keyed by `customerId`) to `customers`. The read model evicts the key when it consumes the tombstone back — there is intentionally no local dual-write, which previously raced in-flight consumer updates and resurrected deleted customers. Deletes are therefore eventually consistent (typically tens of ms locally).
+- **Schema Registry note** — with `SCHEMA_REGISTRY_URL` set, `customers` uses Avro like the other event topics: `topicToAvroSchema` registers a `CustomerUpdated` schema under the `customers-value` subject, and tombstones (`null` values) pass through the `AvroCodec` untouched.
 
 ## Configuration
 
@@ -75,7 +75,7 @@ With the full Docker stack:
 docker compose up --build
 ```
 
-The `customer-view` service consumes the real compacted `customers` topic (group `customer-view`, from beginning) and serves the same REST API on `:3001`.
+The `customer-view` service consumes the real compacted `customers` topic (ephemeral group per start, replaying from the beginning) and serves the same REST API on `:3001`.
 
 ## Verify
 
@@ -94,4 +94,4 @@ In the in-memory demo, `GET /customers` shows CUST-1003 + CUST-1001 (CUST-1002 w
 - **No behavior change by default** — the producer still publishes the same `orders.created` / `payments.completed` events; the compacted changelog is an additional write.
 - **No new dependencies** — the aggregation reducer and the in-memory `CustomerStore` are plain TypeScript (the store is a `Map`).
 - **Pure domain logic** — `customer-state.ts` imports no Kafka code, keeping the aggregation unit-testable in isolation.
-- **What changes** — `customers` is a compacted, JSON-only changelog topic (no Avro schema); the broker compacts it and the `customer-view` service rebuilds the snapshot from the log on every start.
+- **What changes** — `customers` is a compacted changelog topic (JSON by default; Avro via Schema Registry when `SCHEMA_REGISTRY_URL` is set — see the Schema Registry note above); the broker compacts it and the `customer-view` service rebuilds the snapshot from the log on every start.

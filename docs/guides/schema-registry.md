@@ -9,10 +9,10 @@ Plain JSON messages carry no schema, so producer and consumer must agree on the 
 Schema Registry fixes that by storing a **versioned schema per subject** and enforcing **compatibility rules** when a new version is registered:
 
 - **Schema evolution safety** — the registry rejects a change that would break existing consumers, before the new producer even ships.
-- **Backward compatibility** — a consumer compiled against the old schema can read records written with the new schema. We pin `BACKWARD` on every subject because it matches how real consumer pipelines evolve: new producers can start writing new data while older consumers keep reading it.
+- **Backward compatibility** — per the Confluent specification, `BACKWARD` means a consumer using the *new* schema can read records written with the *previous* schema. We pin `BACKWARD` on every subject because it makes consumer-first rollouts safe: deploy consumers with the new schema first (they still decode old records), then roll producers.
 - **A single source of truth** — the schema lives in one place (the registry), and every Avro payload carries its schema id in the wire format, so the reader always knows which schema version to use.
 
-`FORWARD` compatibility flips the direction (old producers, new consumers); `FULL` requires both; `NONE` turns the check off. For this reference project, `BACKWARD` is the right balance — consumers are the long-lived part of a Kafka pipeline.
+`FORWARD` compatibility is the opposite direction (a consumer on the *old* schema can read records written with the *new* schema — safe for producer-first rollouts); `FULL` requires both directions; `NONE` turns the check off. For this reference project, `BACKWARD` is the right balance — consumers are the long-lived part of a Kafka pipeline.
 
 ## What you need
 
@@ -54,12 +54,14 @@ apps/*/src/main.ts                             createBroker(buildBrokerConfig(..
 ## Run it
 
 ```bash
-docker compose --profile schema-registry up -d
+# Point the apps at the registry first (compose reads .env / shell env):
+echo 'SCHEMA_REGISTRY_URL=http://schema-registry:8081' >> .env
+docker compose --profile schema-registry up -d --build
 ```
 
-This starts Kafka, the Schema Registry, and the three app services. The producer and consumer then round-trip `orders.created` / `payments.completed` in Avro over the wire:
+This starts Kafka, the Schema Registry, and the app services. With `SCHEMA_REGISTRY_URL` set, the confluent-driver apps (`producer`, `consumer`, `web`, `customer-view` all pass it through) round-trip `orders.created` / `payments.completed` / compacted `customers` in Avro over the wire; without it they stay on the JSON codec. Remove the line from `.env` to go back to JSON:
 
-1. The `AvroCodec` registers both schemas on first produce (see `init()`), and `docker compose logs producer` shows the events publishing normally — the codec is invisible to app code.
+1. The `AvroCodec` registers all three schemas on first produce (see `init()`), and `docker compose logs producer` shows the events publishing normally — the codec is invisible to app code.
 2. Kafka UI on `:8080` shows the same messages, now as Avro (browse via the "Avro" rendering). DLQ and telemetry topics stay plain JSON.
 3. The consumer decodes the Avro payloads using the schema id embedded in each record.
 
@@ -71,10 +73,10 @@ The registry exposes a REST API. After the stack is up:
 curl http://localhost:8081/subjects
 ```
 
-Expected output — both value subjects registered, per the `{topic}-value` convention:
+Expected output — all three value subjects registered, per the `{topic}-value` convention:
 
 ```json
-["orders.created-value","payments.completed-value"]
+["customers-value","orders.created-value","payments.completed-value"]
 ```
 
 Check compatibility and the schema itself:
@@ -89,7 +91,7 @@ curl http://localhost:8081/subjects/orders.created-value/versions/latest
 To add a field to an event:
 
 1. Add it to the Zod schema in `packages/domain/src/events/*.ts` **and** to the matching Avro record in `packages/domain/src/events/avro-schemas.ts`.
-2. Give the new Avro field a **default** (or make it optional) — an append-only change stays `BACKWARD`-compatible, so old consumers keep reading.
+2. Give the new Avro field a **default** (or make it optional) — an append-only change with a default is compatible in both directions: new consumers fill the default for old records (`BACKWARD`), and old consumers ignore the added field (`FORWARD`).
 3. The sync test (`packages/domain/test/avro-schemas.test.ts`) enforces that the Avro field names always equal the Zod schema keys, so the two can't drift silently.
 
 Change the compatibility level (e.g. to `FULL` or `NONE`) in `AvroCodec.registerAll()` only when you understand the trade-off — see [Why Schema Registry + Avro](#why-schema-registry--avro).

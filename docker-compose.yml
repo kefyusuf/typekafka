@@ -224,8 +224,8 @@ services:
 
   # ---- Security profile (Phase 3c.2) ----
   # kafka-secured is a second KRaft cluster locked down with SASL_SSL (PLAIN
-  # auth + AclAuthorizer, topic-scoped ACLs). Self-signed certs are generated
-  # inside the container by the entrypoint, so no host scripts are needed.
+  # auth + StandardAuthorizer, topic-scoped ACLs). Self-signed certs are generated
+  # inside a dedicated init container (security-certs-init), so no host scripts are needed.
   # security-init is a one-shot job that grants the app user ACLs and gates the
   # secured apps. All run only with: docker compose --profile security up
 
