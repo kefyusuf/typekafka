@@ -23,7 +23,7 @@
     "@typekafka/domain": "*",
     "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
     "@opentelemetry/resources": "^3.1.2",
-    "@opentelemetry/sdk-node": "^0.301.2",
+    "@opentelemetry/sdk-node": "^0.302.0",
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "pino": "^10.4.0",
     "prom-client": "^15.1.3",
