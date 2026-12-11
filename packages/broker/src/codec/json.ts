@@ -17,48 +17,54 @@ import type { MessageCodec } from './types.js';
 export class JsonCodec implements MessageCodec {
   readonly kind = 'json' as const;
 
-  async serialize(topic: string, value: unknown): Promise<Buffer | string | null> {
+  serialize(topic: string, value: unknown): Promise<Buffer | string | null> {
     // A null value is a Kafka tombstone (compacted-topic delete); pass it
     // through instead of the string 'null'.
-    if (value === null) return null;
+    if (value === null) return Promise.resolve(null);
     if (value === undefined) {
-      throw new MessageParseError(
-        `json serialization failed for "${topic}": value is undefined (only explicit null produces a tombstone)`,
-        topic,
-        value,
+      return Promise.reject(
+        new MessageParseError(
+          `json serialization failed for "${topic}": value is undefined (only explicit null produces a tombstone)`,
+          topic,
+          value,
+        ),
       );
     }
     let text: string | undefined;
     try {
       text = JSON.stringify(value);
     } catch (error) {
-      throw new MessageParseError(
-        `json serialization failed for "${topic}": value is not JSON-serializable`,
-        topic,
-        value,
-        error,
+      return Promise.reject(
+        new MessageParseError(
+          `json serialization failed for "${topic}": value is not JSON-serializable`,
+          topic,
+          value,
+          error,
+        ),
       );
     }
     if (text === undefined) {
-      throw new MessageParseError(
-        `json serialization failed for "${topic}": value is not JSON-serializable`,
-        topic,
-        value,
+      return Promise.reject(
+        new MessageParseError(
+          `json serialization failed for "${topic}": value is not JSON-serializable`,
+          topic,
+          value,
+        ),
       );
     }
-    return text;
+    return Promise.resolve(text);
   }
 
-  async deserialize(
+  deserialize(
     _topic: string,
     raw: Buffer | string | null | undefined,
   ): Promise<unknown> {
-    if (raw === null || raw === undefined) return null;
+    if (raw === null || raw === undefined) return Promise.resolve(null);
     const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
     try {
-      return JSON.parse(text) as unknown;
+      return Promise.resolve(JSON.parse(text) as unknown);
     } catch {
-      return text;
+      return Promise.resolve(text);
     }
   }
 }

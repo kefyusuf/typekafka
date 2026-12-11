@@ -34,12 +34,12 @@ apps/*/src/main.ts                              startMetricsServer / metricsMidd
 
 Both adapters emit the same two spans:
 
-| Span | Where | Attributes |
-|---|---|---|
-| `produce` (`produce <topic>`) | `InMemoryBrokerAdapter.produce`, `ConfluentKafkaAdapter.produce` | `messaging.system=kafka`, `messaging.destination=<topic>`; the in-memory adapter also records `messaging.destination_partition` (it knows the partition before "send"; the confluent driver only learns it from the broker's produce response) |
-| `consume` (`consume <topic>`) | `InMemoryBrokerAdapter` handler dispatch, `ConfluentKafkaAdapter` message handler | `messaging.destination=<topic>` plus `topic`, `partition`, `offset` context attributes |
+| Span | Where | Kind / operation | Attributes (OTel Messaging SemConv) |
+|---|---|---|---|
+| `publish <topic>` | `InMemoryBrokerAdapter.produce`, `ConfluentKafkaAdapter.produce` (incl. transactional) | PRODUCER / `publish` | `messaging.system=kafka`, `messaging.destination.name=<topic>`, `messaging.operation.type/name=publish`; in-memory also sets `messaging.kafka.destination.partition` (known before send; the confluent driver only learns it from the broker response) |
+| `process <topic>` | `InMemoryBrokerAdapter` handler dispatch, `ConfluentKafkaAdapter` message handler | CONSUMER / `process` | `messaging.system=kafka`, `messaging.destination.name=<topic>`, `messaging.consumer.group.name=<group>`, `messaging.kafka.offset`, `messaging.kafka.destination.partition` |
 
-The span name is the literal string `produce` / `consume` (span names are static in OpenTelemetry); the topic lives in `messaging.destination`.
+Span names follow the SemConv `{operation} {destination}` shape; successful spans keep status `UNSET` (per the OTel API spec), failures record the exception with status ERROR. Trace context crosses the Kafka boundary as W3C `traceparent`/`tracestate`/`baggage` headers via the standard propagator.
 
 ## Metrics
 
@@ -53,6 +53,7 @@ All counters are labeled by `topic`. `packages/infra/test/metrics.test.ts` asser
 | `nodejs_kafka_retries_total` | Counter | `topic` | consumer |
 | `nodejs_kafka_dlq_total` | Counter | `topic` | consumer |
 | `nodejs_kafka_outbox_published_total` | Counter | `topic` | web (outbox relay) |
+| `nodejs_kafka_idempotency_skipped_total` | Counter | `topic` | consumer, customer-view (duplicate deliveries suppressed) |
 
 ## Configuration
 

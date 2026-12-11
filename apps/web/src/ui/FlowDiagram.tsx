@@ -1,5 +1,5 @@
 import type React from 'react';
-import type { TelemetryEventType } from '@typekafka/domain';
+import type { TelemetryEventType } from '@typekafka/domain/telemetry';
 import './flow.css';
 
 interface Props {
@@ -104,7 +104,7 @@ function boxStyle(state: StageState, accent: string): React.CSSProperties {
     display: 'flex',
     alignItems: 'center',
     gap: 8,
-  } as React.CSSProperties;
+  };
 }
 
 function edgeStyle(state: StageState, accent: string): React.CSSProperties {

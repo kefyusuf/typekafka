@@ -1,5 +1,5 @@
 import { Fragment } from 'react';
-import type { TelemetryEvent, TelemetryEventType } from '@typekafka/domain';
+import type { TelemetryEvent, TelemetryEventType } from '@typekafka/domain/telemetry';
 
 interface Props {
   events: TelemetryEvent[];

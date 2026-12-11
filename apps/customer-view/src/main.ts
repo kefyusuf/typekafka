@@ -1,14 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createBroker, type IMessageBroker } from '@typekafka/broker';
-import {
-  CUSTOMER_TOPIC,
-  applyOrder,
-  applyPayment,
-  createSampleOrder,
-  createSamplePayment,
-  toCustomerUpdated,
-  type CustomerUpdated,
-} from '@typekafka/domain';
+import { CUSTOMER_TOPIC, applyOrder, applyPayment, toCustomerUpdated, type CustomerUpdated } from '@typekafka/domain';
+import { createSampleOrder, createSamplePayment } from '@typekafka/domain/testing';
 import {
   buildBrokerConfig,
   createLogger,
@@ -64,7 +57,7 @@ async function main(): Promise<void> {
   // consumed up to these watermarks on every partition.
   let endOffsets = new Map<number, string>();
   try {
-    endOffsets = (await broker.fetchPartitionEndOffsets?.(CUSTOMER_TOPIC)) ?? new Map();
+    endOffsets = (await broker.fetchPartitionEndOffsets?.(CUSTOMER_TOPIC)) ?? new Map<number, string>();
   } catch (error) {
     // Degraded: replay still happens; readiness reports ready immediately.
     // Loud log so the condition is visible in operations.
@@ -112,7 +105,7 @@ async function main(): Promise<void> {
     httpBasicAuth: config.httpBasicAuth,
     ready: () => progress.caughtUp,
   });
-  const { close } = await server.start(port);
+  const started = await server.start(port);
   logger.info({ port }, 'customer view listening');
 
   // LIFO registration: HTTP close -> consumer dispose -> broker -> tracing last.
@@ -121,7 +114,7 @@ async function main(): Promise<void> {
       { name: 'tracing', shutdown: () => tracing.shutdown() },
       { name: 'broker', shutdown: () => broker.disconnect() },
       { name: 'customer-consumer', shutdown: () => consumerDisposer() },
-      { name: 'customer-view-server', shutdown: () => close() },
+      { name: 'customer-view-server', shutdown: () => started.close() },
     ],
     { logger },
   );

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Response } from 'express';
-import type { TelemetryEvent } from '@typekafka/domain';
+import type { TelemetryEvent } from '@typekafka/domain/telemetry';
 import { SseHub } from '../src/sse.js';
 
 function fakeRes(overrides: { write?: () => boolean } = {}) {

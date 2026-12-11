@@ -1,16 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { KafkaContainer, type StartedKafkaContainer } from '@testcontainers/kafka';
+import {
+  GenericContainer,
+  Network,
+  Wait,
+  type StartedNetwork,
+  type StartedTestContainer,
+} from 'testcontainers';
 import { createBroker } from '@typekafka/broker';
 import type { IMessageBroker, KafkaMessage } from '@typekafka/broker';
-import {
-  DLQ_TOPIC,
-  TOPIC_ORDER_CREATED,
-  createSampleOrder,
-  parseEvent,
-  type OrderCreated,
-} from '@typekafka/domain';
+import { DLQ_TOPIC, TOPIC_ORDER_CREATED, parseEvent, type OrderCreated } from '@typekafka/domain';
+import { createSampleOrder } from '@typekafka/domain/testing';
 import { DlqManager, createIdempotencyFilter, type AppLogger } from '@typekafka/infra';
 import { createHandlerRunner } from '../../src/handler-runner.js';
 
@@ -73,7 +74,7 @@ async function ensureTopics(broker: IMessageBroker): Promise<void> {
     try {
       await broker.createTopics([
         { name: TOPIC_ORDER_CREATED, numPartitions: 1 },
-        { name: DLQ_TOPIC, numPartitions: 1 },
+        { name: DLQ_TOPIC, numPartitions: 3 },
       ]);
       return;
     } catch {
@@ -83,33 +84,70 @@ async function ensureTopics(broker: IMessageBroker): Promise<void> {
   throw new Error('failed to create topics after retries');
 }
 
+// Host port published for the PLAINTEXT (host-facing) listener. Fixed
+// because KAFKA_ADVERTISED_LISTENERS must name it before the container
+// starts; the internal BROKER listener (9092) stays network-private.
+const HOST_PLAINTEXT_PORT = 19092;
+
 describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, confluent driver)', () => {
-  let container: StartedKafkaContainer;
+  let container: StartedTestContainer;
+  let network: StartedNetwork;
   let bootstrapServers: string;
 
   beforeAll(async () => {
-    container = await new KafkaContainer('confluentinc/cp-kafka:7.6.0').start();
+    // apache/kafka:3.7.0 (compose parity) via GenericContainer:
+    // @testcontainers/kafka's KafkaContainer starter scripts hardcode the
+    // Confluent image layout (/etc/confluent/docker/run) and cannot boot
+    // apache images. Env mirrors the compose `kafka` service, plus a
+    // host-facing PLAINTEXT listener advertised as 127.0.0.1:<fixed port>
+    // so the host-side client can follow metadata redirects.
+    network = await new Network().start();
+    container = await new GenericContainer('apache/kafka:3.7.0')
+      .withNetwork(network)
+      .withNetworkAliases('kafka-it')
+      .withExposedPorts({ container: 9093, host: HOST_PLAINTEXT_PORT })
+      .withEnvironment({
+        CLUSTER_ID: '4L6g3nShT-eMCtK--X86sw',
+        KAFKA_NODE_ID: '1',
+        KAFKA_PROCESS_ROLES: 'broker,controller',
+        KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka-it:9094',
+        KAFKA_LISTENERS: 'BROKER://:9092,PLAINTEXT://:9093,CONTROLLER://:9094',
+        KAFKA_ADVERTISED_LISTENERS: `BROKER://kafka-it:9092,PLAINTEXT://127.0.0.1:${HOST_PLAINTEXT_PORT}`,
+        KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:
+          'BROKER:PLAINTEXT,PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT',
+        KAFKA_INTER_BROKER_LISTENER_NAME: 'BROKER',
+        KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER',
+        KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1',
+        KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1',
+        KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1',
+        KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0',
+        KAFKA_LOG_DIRS: '/tmp/kraft-combined-logs',
+        KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false',
+      })
+      .withWaitStrategy(Wait.forLogMessage(/Kafka Server started/))
+      .withStartupTimeout(240_000)
+      .start();
     bootstrapServers = `${container.getHost()}:${container.getMappedPort(9093)}`;
     const bootstrap = makeBroker(bootstrapServers);
     await bootstrap.connect();
     await ensureTopics(bootstrap);
     await bootstrap.disconnect();
-  }, 240000);
+  }, 300000);
 
   afterAll(async () => {
     await container?.stop().catch(() => {});
+    await network?.stop().catch(() => {});
   });
 
   it('end-to-end happy path: consumes orders.created exactly once and idempotency suppresses a redelivered duplicate', async () => {
     const broker = makeBroker(bootstrapServers);
     await broker.connect();
 
-    const idempotency = createIdempotencyFilter({ maxSize: 1000 });
+    const idempotency = createIdempotencyFilter({ maxEntries: 1000 });
     const handled: OrderCreated[] = [];
 
     try {
       const dlq = new DlqManager(broker);
-      await dlq.ensureTopic();
 
       const runner = createHandlerRunner(
         broker,
@@ -125,22 +163,29 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
         },
         noopLogger,
       );
+      // Unique group + fromBeginning: deterministic — no subscription-ready
+      // sleep needed, the group replays from the topic start regardless of
+      // produce timing.
       await broker.consume([TOPIC_ORDER_CREATED], runner, {
         manualCommit: true,
         groupId: 'it-happy',
-        fromBeginning: false,
+        fromBeginning: true,
       });
-      await sleep(800);
 
       const order = createSampleOrder(11);
       await broker.produce(TOPIC_ORDER_CREATED, order, { key: order.orderId });
       await waitFor(() => handled.length === 1);
 
+      // Redeliver the same event, then a NEW order: waiting for the new one
+      // proves the duplicate was consumed (and skipped by idempotency)
+      // rather than merely not-yet-delivered.
       await broker.produce(TOPIC_ORDER_CREATED, order, { key: order.orderId });
-      await sleep(2500);
+      const next = createSampleOrder(12);
+      await broker.produce(TOPIC_ORDER_CREATED, next, { key: next.orderId });
+      await waitFor(() => handled.length === 2);
 
-      expect(handled).toHaveLength(1);
-      expect(handled[0]?.orderId).toBe(order.orderId);
+      expect(handled.filter((o) => o.orderId === order.orderId)).toHaveLength(1);
+      expect(handled[1]?.orderId).toBe(next.orderId);
     } finally {
       await broker.disconnect();
     }
@@ -154,7 +199,6 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
 
     try {
       const dlq = new DlqManager(broker);
-      await dlq.ensureTopic();
 
       const runner = createHandlerRunner(
         broker,
@@ -172,37 +216,47 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
       await broker.consume([TOPIC_ORDER_CREATED], runner, {
         manualCommit: true,
         groupId: 'it-dlq',
-        fromBeginning: false,
+        fromBeginning: true,
       });
       await broker.consume([DLQ_TOPIC], (message, ctx) => {
         deadLettered.push(message);
         return ctx.commit();
-      }, { fromBeginning: false });
-      await sleep(800);
+      }, { fromBeginning: true });
 
       const order = createSampleOrder(22);
       await broker.produce(TOPIC_ORDER_CREATED, order, { key: order.orderId });
-      await waitFor(() => deadLettered.length === 1);
+      // fromBeginning replay also dead-letters earlier tests' orders first;
+      // wait for THIS order's entry specifically (metadata round-trips on
+      // this setup can be slow, hence the generous deadline).
+      await waitFor(
+        () =>
+          deadLettered.some(
+            (m) =>
+              (m.value as { original?: { orderId?: string } } | undefined)?.original
+                ?.orderId === order.orderId,
+          ),
+        240_000,
+      );
 
-      expect(deadLettered).toHaveLength(1);
-      const entry = deadLettered[0]?.value as { attempts: number; original: unknown } | undefined;
+      const entry = deadLettered
+        .map((m) => m.value as { attempts: number; original: { orderId: string } })
+        .find((e) => e.original?.orderId === order.orderId);
       expect(entry?.attempts).toBe(1);
       expect(entry?.original).toMatchObject({ orderId: order.orderId });
     } finally {
       await broker.disconnect();
     }
-  }, 60000);
+  }, 300000);
 
   it('relay/consumer restart idempotency: already-processed events are not reprocessed after reconnect', async () => {
     const broker = makeBroker(bootstrapServers);
     await broker.connect();
 
-    const idempotency = createIdempotencyFilter({ maxSize: 1000 });
+    const idempotency = createIdempotencyFilter({ maxEntries: 1000 });
     const handled: OrderCreated[] = [];
 
     try {
       const dlq = new DlqManager(broker);
-      await dlq.ensureTopic();
 
       const orders = [createSampleOrder(31), createSampleOrder(32), createSampleOrder(33)];
 
@@ -223,24 +277,29 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
       await broker.consume([TOPIC_ORDER_CREATED], runner, {
         manualCommit: true,
         groupId: 'it-restart',
-        fromBeginning: false,
+        fromBeginning: true,
       });
-      await sleep(800);
 
       for (const order of orders) {
         await broker.produce(TOPIC_ORDER_CREATED, order, { key: order.orderId });
       }
-      await waitFor(() => handled.length === orders.length);
-      await sleep(1000);
-
+      // fromBeginning also replays earlier tests' orders through this
+      // handler — wait until OUR three orders have each been handled.
+      await waitFor(
+        () => orders.every((o) => handled.some((h) => h.orderId === o.orderId)),
+        240_000,
+      );
       const before = handled.length;
 
       await broker.disconnect();
 
+      // Restart with a FRESH idempotency filter (process restart loses
+      // in-memory state): protection must now come from committed group
+      // offsets, not the filter. The same groupId resumes after the last
+      // committed offset — already-processed orders are not redelivered.
       const broker2 = makeBroker(bootstrapServers);
       await broker2.connect();
       const dlq2 = new DlqManager(broker2);
-      await dlq2.ensureTopic();
       const runner2 = createHandlerRunner(
         broker2,
         dlq2,
@@ -251,7 +310,7 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
           },
           attempts: 1,
           groupId: 'it-restart',
-          idempotency,
+          idempotency: createIdempotencyFilter({ maxEntries: 1000 }),
         },
         noopLogger,
       );
@@ -260,12 +319,26 @@ describe.skipIf(!dockerAvailable)('real-Kafka integration suite (Docker-gated, c
         groupId: 'it-restart',
         fromBeginning: false,
       });
-      await sleep(3000);
 
-      expect(handled).toHaveLength(before);
+      // Liveness proof: a NEW order must flow through the restarted
+      // consumer (a dead consumer would pass a mere "nothing reprocessed"
+      // assertion vacuously).
+      const afterRestart = createSampleOrder(34);
+      await broker2.produce(TOPIC_ORDER_CREATED, afterRestart, { key: afterRestart.orderId });
+      await waitFor(
+        () => handled.some((h) => h.orderId === afterRestart.orderId),
+        240_000,
+      );
+      expect(handled.length).toBeGreaterThanOrEqual(before + 1);
+
+      // Already-processed orders were handled exactly once each.
+      for (const order of orders) {
+        expect(handled.filter((o) => o.orderId === order.orderId)).toHaveLength(1);
+      }
+      expect(handled[handled.length - 1]?.orderId).toBe(afterRestart.orderId);
       await broker2.disconnect();
     } finally {
       await broker.disconnect().catch(() => {});
     }
-  }, 60000);
+  }, 300000);
 });

@@ -331,6 +331,9 @@ describe('makeProducedHook', () => {
         payload: { eventId: 'evt-1', orderId: 'ORD-1' },
         key: 'ORD-1',
         createdAt: new Date().toISOString(),
+        attempts: 0,
+        traceparent: null,
+        tracestate: null,
       },
       result: { topic: 'orders.created', partition: 0, offset: '0' },
     });

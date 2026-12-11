@@ -54,7 +54,7 @@ interface HttpErrorLike {
  */
 export function createJsonErrorHandler(logger?: HttpErrorLogger): ErrorRequestHandler {
   return (err, _req, res, _next) => {
-    const candidate = err as HttpErrorLike | null;
+    const candidate = err as unknown as HttpErrorLike | null;
     const type = typeof candidate?.type === 'string' ? candidate.type : undefined;
     const status =
       typeof candidate?.status === 'number'
@@ -72,7 +72,7 @@ export function createJsonErrorHandler(logger?: HttpErrorLogger): ErrorRequestHa
       return;
     }
 
-    logger?.error({ err }, 'unhandled HTTP error');
+    logger?.error({ err: err as unknown }, 'unhandled HTTP error');
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal server error' });
     }

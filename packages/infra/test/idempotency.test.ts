@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createIdempotencyFilter,
   IdempotencyFilter,
@@ -54,6 +54,22 @@ describe('IdempotencyFilter (async store contract)', () => {
     await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(false);
     now += 11;
     await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(true);
+  });
+
+  it('expires entries after ttlMs (fake timers)', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const filter = createIdempotencyFilter({ ttlMs: 10 });
+      await filter.tryAcquire('g', 't', 'e1');
+      await filter.complete('g', 't', 'e1');
+      await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(false);
+
+      vi.advanceTimersByTime(11);
+      await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('concurrent Promise.all claims have exactly one winner', async () => {

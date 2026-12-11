@@ -1,10 +1,5 @@
 import type { IMessageBroker } from '@typekafka/broker';
-import {
-  TELEMETRY_TOPIC,
-  TelemetryEventSchema,
-  type TelemetryEvent,
-  type TelemetryEventType,
-} from '@typekafka/domain';
+import { TELEMETRY_TOPIC, TelemetryEventSchema, type TelemetryEvent, type TelemetryEventType } from '@typekafka/domain/telemetry';
 import type { AppLogger } from './logger.js';
 
 export interface TelemetryInput {

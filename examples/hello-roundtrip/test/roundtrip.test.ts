@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { TOPIC_ORDER_CREATED, createSampleOrder, parseEvent } from '@typekafka/domain';
+import { TOPIC_ORDER_CREATED, parseEvent } from '@typekafka/domain';
+import { createSampleOrder } from '@typekafka/domain/testing';
 import { runRoundtrip } from '../src/roundtrip.js';
 
 describe('hello-roundtrip (consumes packed @typekafka tarballs)', () => {
