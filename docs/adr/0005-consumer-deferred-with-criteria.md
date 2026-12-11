@@ -64,6 +64,39 @@ into the service is forbidden, because two copies drift and neither keeps the co
 stays green and unarchived, and its automated tests remain the available verification evidence
 while no external consumer exists. The suite had 152 unit tests when this ADR was accepted.
 
+## Operating assumptions assessed for reuse (2026-12-11, issue #62)
+
+Before any external reuse, the outbox operating contract was audited and
+pinned (see `docs/guides/outbox.md` for the full contract):
+
+- **Same-connection invariant is now runtime-checked**, not just
+  documented: `OrderStore.createOrderWithOutbox` rejects an `OutboxStore`
+  on a different `DatabaseSync` connection and rejects nested-transaction
+  composition — a consumer cannot accidentally believe it has atomicity it
+  does not have. Rollback spans domain + outbox + aggregate rows together
+  (tested with synthetic disposable databases, separate-connection misuse,
+  and closed-store failures).
+- **Single-relay ownership**: exactly one relay per (store, broker) pair;
+  there is no leasing. Multi-instance sharing of one SQLite file is
+  explicitly unsupported.
+- **Capacity/admission**: pending storage is bounded only by disk; there
+  is no admission rejection, and accepted rows are never silently
+  discarded (quarantine after bounded attempts; retention purge touches
+  published rows only, opt-in). Broker-outage behavior differs by relay
+  mode and is documented (transactional mode charges no attempts on
+  `beginTransaction` failure; sequential mode can quarantine during long
+  outages).
+- **Backup/restore**: file-copy snapshot semantics are defined (checkpoint
+  then copy; restore = replace + restart). Identities (`eventId`,
+  `orderId`) are stable across restore; pending rows republish
+  at-least-once. Cross-restart consumer dedupe requires the durable
+  `IdempotencyStore` contract, not the in-memory reference filter.
+- **No exactly-once claim** is made anywhere; SQLite scope is retained
+  deliberately. A consumer whose datastore or tenancy model violates the
+  same-connection invariant or single-host file assumption still falls
+  under the "write a separate relay" criterion above, now with the
+  failure conditions made concrete and testable.
+
 ## Verification
 
 No test holds a deferral. At acceptance, verification evidence comprised 152 unit tests across
