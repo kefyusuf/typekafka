@@ -94,7 +94,7 @@ This starts the normal stack **plus** the observability services:
 
 ## Verify
 
-1. **Metrics are scraped** — open Prometheus at `:9090` → *Status → Targets*. The `typekafka` job should show `producer:9464`, `consumer:9465`, `web:3000`, `customer-view:3001` **UP**, and the `otel-collector` job should show `otel-collector:8888` **UP**. (Prometheus scrapes over the compose network; the individual ports are not published to the host.)
+1. **Metrics are scraped** — open Prometheus at `:9090` → *Status → Targets*. The `consumer:9465`, `web:3000` and `customer-view:3001` targets should be **UP**, and the `otel-collector` job should show `otel-collector:8888` **UP**. (`producer:9464` shows DOWN once the batch producer has exited — that is expected, not a scrape failure.) Prometheus scrapes over the compose network; the individual app ports are not published to the host (except web/customer-view UIs).
 2. **Generate traffic** — `docker compose up producer` publishes a batch and exits; the consumer keeps running. `curl http://localhost:3000/api/orders` (POST) exercises the web outbox path.
 3. **See spans** — `docker compose logs otel-collector` shows `produce` / `consume` spans with their `messaging.*` attributes.
 4. **See metrics** — open Grafana at `:3002` and open the **Node.js Kafka** dashboard (datasource + dashboard are provisioned, no setup). Panels: rate of messages produced/consumed, retries, DLQ total, handler duration p95, outbox published.
