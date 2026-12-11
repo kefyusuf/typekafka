@@ -183,6 +183,130 @@ describe('web server', () => {
   });
 });
 
+describe('web server hardening', () => {
+  const basicAuth = (user: string, pass: string) =>
+    `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+
+  async function setupHardened(
+    overrides: { staticDir?: string; httpBasicAuth?: string } = {},
+  ): Promise<RunningServer> {
+    const broker = createBroker({
+      driver: 'in-memory',
+      connection: { brokers: ['in-memory://'], clientId: 'web-hardening-test' },
+      memoryAutoCommit: false,
+    });
+    await broker.connect();
+    await broker.createTopics([{ name: 'orders.created', numPartitions: 1 }]);
+    const db = new DatabaseSync(':memory:');
+    const orderStore = new OrderStore(db);
+    const outboxStore = new OutboxStore(db);
+    const relay = new OutboxRelay({ broker, store: outboxStore, logger, transactional: false });
+    const ws = createWebServer({
+      broker,
+      logger,
+      groupId: 'web-hardening-test',
+      orderStore,
+      outboxStore,
+      relay,
+      ...overrides,
+    });
+    const { port, close } = await ws.start(0);
+    return { ws, port, broker, outboxStore, close };
+  }
+
+  it('gates static assets behind basic auth while /api/health stays open', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'typekafka-static-'));
+    writeFileSync(join(dir, 'index.html'), '<h1>demo</h1>');
+    const s = await setupHardened({ staticDir: dir, httpBasicAuth: 'alice:secret' });
+    running.push(s);
+    try {
+      const unauthenticated = await fetch(`http://127.0.0.1:${s.port}/`);
+      expect(unauthenticated.status).toBe(401);
+
+      const health = await fetch(`http://127.0.0.1:${s.port}/api/health`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({ ok: true });
+
+      const authenticated = await fetch(`http://127.0.0.1:${s.port}/`, {
+        headers: { authorization: basicAuth('alice', 'secret') },
+      });
+      expect(authenticated.status).toBe(200);
+      expect(await authenticated.text()).toContain('<h1>demo</h1>');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects integer-overflow and unbounded order payloads with 400', async () => {
+    const s = await setupHardened();
+    running.push(s);
+
+    const overflow = await fetch(`http://127.0.0.1:${s.port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ quantity: 9007199254740991, unitPriceCents: 9007199254740991 }),
+    });
+    expect(overflow.status).toBe(400);
+
+    const whitespaceSku = await fetch(`http://127.0.0.1:${s.port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sku: '   ', quantity: 1, unitPriceCents: 100 }),
+    });
+    expect(whitespaceSku.status).toBe(400);
+
+    const longSku = await fetch(`http://127.0.0.1:${s.port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sku: 'x'.repeat(65), quantity: 1, unitPriceCents: 100 }),
+    });
+    expect(longSku.status).toBe(400);
+    expect(s.outboxStore.countPending()).toBe(0);
+  });
+
+  it('returns structured JSON (not HTML) for malformed and oversized bodies', async () => {
+    const s = await setupHardened();
+    running.push(s);
+
+    const malformed = await fetch(`http://127.0.0.1:${s.port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{ not json',
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.headers.get('content-type')).toContain('application/json');
+    expect(await malformed.json()).toEqual({ error: 'Malformed JSON body' });
+
+    const oversized = await fetch(`http://127.0.0.1:${s.port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sku: 'x'.repeat(20_000),
+        quantity: 1,
+        unitPriceCents: 100,
+      }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toEqual({ error: 'Request body too large' });
+  });
+
+  it('sends hardening headers and no X-Powered-By', async () => {
+    const s = await setupHardened();
+    running.push(s);
+
+    const res = await fetch(`http://127.0.0.1:${s.port}/api/health`);
+    expect(res.headers.get('x-powered-by')).toBeNull();
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(res.headers.get('cross-origin-opener-policy')).toBe('same-origin');
+    expect(res.headers.get('permissions-policy')).toContain('camera=()');
+  });
+});
+
 describe('makeProducedHook', () => {
   it('increments outboxPublishedTotal for the published topic when metrics are passed', async () => {
     const metrics = createMetrics();

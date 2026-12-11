@@ -139,6 +139,52 @@ describe('customer view server', () => {
     expect(await missing.json()).toEqual({ error: 'Customer not found' });
   });
 
+  it('GET /customers paginates with limit/cursor', async () => {
+    const s = await setup();
+    running.push(s);
+    for (const id of ['CUST-1', 'CUST-2', 'CUST-3']) {
+      s.store.apply(message(id, sampleCustomer(id)));
+    }
+
+    const page1 = await fetch(`http://127.0.0.1:${s.port}/customers?limit=2`);
+    expect(page1.status).toBe(200);
+    const body1 = (await page1.json()) as {
+      customers: CustomerUpdated[];
+      nextCursor: string | null;
+    };
+    expect(body1.customers.map((c) => c.customerId)).toEqual(['CUST-1', 'CUST-2']);
+    expect(body1.nextCursor).toBe('CUST-2');
+
+    const page2 = await fetch(
+      `http://127.0.0.1:${s.port}/customers?limit=2&cursor=CUST-2`,
+    );
+    const body2 = (await page2.json()) as {
+      customers: CustomerUpdated[];
+      nextCursor: string | null;
+    };
+    expect(body2.customers.map((c) => c.customerId)).toEqual(['CUST-3']);
+    expect(body2.nextCursor).toBeNull();
+
+    const invalid = await fetch(`http://127.0.0.1:${s.port}/customers?limit=0`);
+    expect(invalid.status).toBe(400);
+    const invalidText = await fetch(`http://127.0.0.1:${s.port}/customers?limit=abc`);
+    expect(invalidText.status).toBe(400);
+  });
+
+  it('DELETE /customers/:id returns 500 JSON and keeps the record when produce fails', async () => {
+    const s = await setup();
+    running.push(s);
+    s.store.apply(message('CUST-7', sampleCustomer('CUST-7')));
+    s.produce.mockRejectedValueOnce(new Error('broker down'));
+
+    const res = await fetch(`http://127.0.0.1:${s.port}/customers/CUST-7`, {
+      method: 'DELETE',
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'Failed to delete customer' });
+    expect(s.store.get('CUST-7')).toBeDefined();
+  });
+
   it('DELETE /customers/:id produces a tombstone and evicts the key', async () => {
     const s = await setup();
     running.push(s);
