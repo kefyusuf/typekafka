@@ -7,13 +7,15 @@ import type {
   RetryTopicScheduler,
   TelemetryClient,
 } from '@typekafka/infra';
-import { setTimeout as sleep } from 'node:timers/promises';
 import {
   extractMessageMeta,
   runHandlerWithRetry,
   safeDeadLetter,
   type ConsumerMetrics,
 } from './pipeline-shared.js';
+import type { HandlerMeta } from './handler-runner.js';
+
+export type { ConsumerMetrics } from './pipeline-shared.js';
 
 export interface RetryHandlerConfig<T> {
   /**
@@ -23,29 +25,39 @@ export interface RetryHandlerConfig<T> {
    * first published to — not a hard-coded one.
    */
   parse: (value: unknown, originalTopic: string) => T;
-  /** Business handler, receives the validated payload. */
-  handler: (payload: T) => Promise<void>;
+  /** Business handler, receives the validated payload plus broker coordinates. */
+  handler: (payload: T, meta: HandlerMeta) => Promise<void> | void;
   /** In-process retry attempts per retry-topic delivery. Defaults to 2. */
   attempts?: number;
   baseDelayMs?: number;
   /** Optional telemetry emitter; each pipeline step publishes an event. */
   telemetry?: TelemetryClient;
-  /** Consumer group id, used in telemetry copy. */
+  /** Consumer group id, used in telemetry copy and idempotency scoping. */
   groupId?: string;
   /** Optional prometheus metrics; skipped when not provided. */
   metrics?: ConsumerMetrics;
   /** Optional idempotency filter; skips already-processed event ids. */
   idempotency?: IdempotencyFilter;
+  /** Permanent-error predicate forwarded to the in-process retry loop. */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
 /**
  * Wraps a single handler with the retry-topic delivery pipeline:
  *
- *   1. park   -> hold not-yet-due messages until `next-deliver-at`
- *   2. parse  -> schema validation (invalid messages go straight to DLQ)
- *   3. retry  -> exponential backoff for transient failures
- *   4. route  -> re-schedule on the retry topic, or dead-letter at max deliveries
- *   5. commit -> offset committed only after the outcome is published
+ *   1. parse  -> schema validation (invalid messages go straight to DLQ,
+ *                attributed to their TRUE originating topic)
+ *   2. retry  -> exponential backoff for transient failures
+ *   3. route  -> re-schedule onto the next delay tier, or dead-letter at
+ *                max deliveries (checked FIRST — no parking, no unbounded
+ *                requeue: the tier topic encodes the wait)
+ *   4. commit -> offset committed only after the outcome is published;
+ *                metrics/telemetry fire strictly after broker writes
+ *
+ * There is deliberately NO park/sleep/requeue step any more: delayed
+ * delivery is the tier topic's job, so this handler never blocks a
+ * partition on a timer and `max.poll.interval.ms` is never breached by
+ * parked messages.
  */
 export function createRetryTopicRunner<T>(
   scheduler: RetryTopicScheduler,
@@ -63,55 +75,12 @@ export function createRetryTopicRunner<T>(
     const idempotency = config.idempotency;
     const groupLabel = config.groupId ?? 'consumer';
     // The topic the message was first published to (carried on the
-    // `retry.original-topic` header). Used to parse the parked payload with the
-    // correct schema instead of assuming a single source topic.
+    // `retry.original-topic` header). Used to parse the parked payload with
+    // the correct schema instead of assuming a single source topic.
     const originalTopic = scheduler.parseOriginalTopic(message.headers) ?? TOPIC_ORDER_CREATED;
+    const { retryCount } = scheduler.parseRetryHeaders(message.headers);
 
-    // --- 1. retry headers + delayed-requeue ---
-    // A not-yet-due message is re-queued onto the retry topic (preserving its
-    // retry count and scheduled time) and the offset is committed, so the
-    // partition is freed immediately instead of being blocked by an
-    // in-handler `await sleep(parkMs)` (head-of-line blocking / rebalance
-    // stall). The retry topic redelivers the message once it is due.
-    //
-    // The wait is throttled by a bounded sleep rather than a single long one:
-    // a full `sleep(parkMs)` would block the partition for the whole backoff,
-    // while no sleep at all would busy-loop on low-latency brokers (and starve
-    // the event loop). REQUEUE_THROTTLE_MS caps each hop; across hops the
-    // cumulative wait tracks `next-deliver-at`. Bounded by maxDeliveries, so a
-    // permanently-stuck message escalates to the DLQ rather than requeueing
-    // forever.
-    const REQUEUE_THROTTLE_MS = 1_000;
-    const { retryCount, nextDeliverAtMs } = scheduler.parseRetryHeaders(message.headers);
-    const parkMs = scheduler.parkDelayMs(retryCount, nextDeliverAtMs);
-    if (parkMs > 0) {
-      logger.info(
-        {
-          topic: message.topic,
-          partition: message.partition,
-          offset: message.offset,
-          retryCount,
-          nextDeliverAtMs,
-        },
-        'retry message not yet due — re-queuing onto retry topic',
-      );
-      await telemetry?.emit({
-        type: 'retry-parked',
-        topic: message.topic,
-        eventId: meta.eventId,
-        orderId: meta.orderId,
-        partition: message.partition,
-        offset: message.offset,
-        message: `Retry message not yet due — re-queued onto ${scheduler.topicName} (due in ${parkMs}ms)`,
-        concept: 'retry-topic',
-      });
-      await sleep(Math.min(parkMs, REQUEUE_THROTTLE_MS));
-      await scheduler.requeue(message, retryCount, nextDeliverAtMs);
-      await context.commit();
-      return;
-    }
-
-    // --- 2. parse / validate ---
+    // --- 1. parse / validate ---
     let payload: T;
     try {
       if (message.deserializationError) throw message.deserializationError;
@@ -127,6 +96,11 @@ export function createRetryTopicRunner<T>(
         },
         'invalid retry message, sending to DLQ',
       );
+      await safeDeadLetter(dlq, message, error, retryCount, logger, {
+        consumerGroup: groupLabel,
+        originTopic: originalTopic,
+      });
+      metrics?.dlqTotal.labels({ topic: message.topic }).inc();
       await telemetry?.emit({
         type: 'invalid-to-dlq',
         topic: message.topic,
@@ -137,34 +111,41 @@ export function createRetryTopicRunner<T>(
         message: 'Retry payload failed schema validation — sent straight to DLQ',
         concept: 'schema-validation',
       });
-      metrics?.dlqTotal.labels({ topic: message.topic }).inc();
-      await safeDeadLetter(dlq, message, error, retryCount, logger);
       await context.commit();
       return;
     }
 
-    // --- idempotency guard (at-least-once safety) ---
-    // Only already-completed event ids are skipped; a transient retry has not
-    // been marked yet, so genuine retries are never suppressed.
-    if (meta.eventId !== 'unknown' && idempotency?.isDuplicate(meta.eventId)) {
-      logger.debug(
-        { topic: message.topic, partition: message.partition, offset: message.offset, eventId: meta.eventId },
-        'duplicate eventId already processed, skipping',
-      );
-      await telemetry?.emit({
-        type: 'duplicate-skipped',
-        topic: message.topic,
-        eventId: meta.eventId,
-        orderId: meta.orderId,
-        partition: message.partition,
-        offset: message.offset,
-        message: 'Duplicate eventId already processed — skipped (idempotency)',
-        concept: 'idempotency',
-      });
-      metrics?.idempotencySkipped.labels({ topic: message.topic }).inc();
-      await context.commit();
-      return;
+    // --- idempotency guard (scoped atomic claim; topic = ORIGINAL topic so
+    // the same event re-delivered on a later tier is still deduped) ---
+    let idemClaimed = false;
+    if (meta.eventId !== 'unknown' && idempotency) {
+      idemClaimed = await idempotency.tryAcquire(groupLabel, originalTopic, meta.eventId);
+      if (!idemClaimed) {
+        logger.debug(
+          { topic: message.topic, partition: message.partition, offset: message.offset, eventId: meta.eventId },
+          'duplicate eventId already processed, skipping',
+        );
+        await telemetry?.emit({
+          type: 'duplicate-skipped',
+          topic: message.topic,
+          eventId: meta.eventId,
+          orderId: meta.orderId,
+          partition: message.partition,
+          offset: message.offset,
+          message: 'Duplicate eventId already processed — skipped (idempotency)',
+          concept: 'idempotency',
+        });
+        metrics?.idempotencySkipped.labels({ topic: message.topic }).inc();
+        await context.commit();
+        return;
+      }
     }
+    const releaseIdem = async (): Promise<void> => {
+      if (idemClaimed && idempotency && meta.eventId !== 'unknown') {
+        await idempotency.release(groupLabel, originalTopic, meta.eventId);
+        idemClaimed = false;
+      }
+    };
 
     metrics?.messagesConsumed.labels({ topic: message.topic }).inc();
 
@@ -179,21 +160,29 @@ export function createRetryTopicRunner<T>(
       concept: 'retry-topic',
     });
 
-    // --- 3. retry business handler ---
+    // --- 2. retry business handler ---
     try {
       await runHandlerWithRetry({
         message,
         meta,
-        handler: () => config.handler(payload),
+        handler: async () => {
+          await config.handler(payload, {
+            topic: message.topic,
+            partition: message.partition,
+            offset: message.offset,
+            key: message.key,
+          });
+        },
         attempts,
         baseDelayMs,
         metrics,
         telemetry,
         logger,
         retryLogMessage: 'retry handler failed, will retry',
+        shouldRetry: config.shouldRetry,
       });
     } catch (error) {
-      // --- 4. exhausted: re-schedule or dead-letter at max deliveries ---
+      // --- 3. exhausted: dead-letter at max deliveries, else next tier ---
       if (scheduler.isMaxRetries(retryCount)) {
         logger.error(
           {
@@ -205,6 +194,12 @@ export function createRetryTopicRunner<T>(
           },
           'retry message exhausted max deliveries, sending to DLQ',
         );
+        await safeDeadLetter(dlq, message, error, retryCount, logger, {
+          consumerGroup: groupLabel,
+          originTopic: originalTopic,
+        });
+        await releaseIdem();
+        metrics?.dlqTotal.labels({ topic: message.topic }).inc();
         await telemetry?.emit({
           type: 'dead-lettered',
           topic: message.topic,
@@ -215,8 +210,6 @@ export function createRetryTopicRunner<T>(
           message: 'Handler exhausted retries — message sent to orders.dlq',
           concept: 'dead-letter-queue',
         });
-        metrics?.dlqTotal.labels({ topic: message.topic }).inc();
-        await safeDeadLetter(dlq, message, error, retryCount, logger);
         await context.commit();
         return;
       }
@@ -229,8 +222,10 @@ export function createRetryTopicRunner<T>(
           retryCount,
           err: error,
         },
-        'retry handler exhausted, re-scheduling on retry topic',
+        'retry handler exhausted, re-scheduling on next retry tier',
       );
+      await scheduler.schedule(message, error, retryCount);
+      await releaseIdem();
       await telemetry?.emit({
         type: 'retry-scheduled',
         topic: message.topic,
@@ -238,18 +233,17 @@ export function createRetryTopicRunner<T>(
         orderId: meta.orderId,
         partition: message.partition,
         offset: message.offset,
-        message: 'Handler exhausted in-process retries — re-scheduled on orders.retry',
+        message: 'Handler exhausted retries — re-scheduled on the next retry tier',
         concept: 'scheduled-retry',
       });
-      await scheduler.schedule(message, error, retryCount);
       await context.commit();
       return;
     }
 
-    // --- 5. commit on success ---
-    // Mark only after successful processing so genuine in-flight retries
-    // (which have not completed) are never suppressed by the idempotency guard.
-    if (meta.eventId !== 'unknown') idempotency?.mark(meta.eventId);
+    // --- 4. commit on success ---
+    if (idemClaimed && idempotency && meta.eventId !== 'unknown') {
+      await idempotency.complete(groupLabel, originalTopic, meta.eventId);
+    }
     await context.commit();
     await telemetry?.emit({
       type: 'committed',

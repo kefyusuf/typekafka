@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { createBroker, type IMessageBroker, type KafkaMessage } from '@typekafka/broker';
-import { RETRY_TOPIC } from '@typekafka/domain';
 import { RetryTopicScheduler } from '../src/retry-topic.js';
 
 function brokerWithTopic() {
@@ -72,7 +71,7 @@ describe('RetryTopicScheduler', () => {
     expect(scheduler.parkDelayMs(2, now + 25_000, now)).toBe(25_000);
   });
 
-  it('schedule produces to orders.retry with headers', async () => {
+  it('schedule produces to the first tier topic with preserved + retry headers', async () => {
     const broker = brokerWithTopic();
     await broker.connect();
 
@@ -80,7 +79,7 @@ describe('RetryTopicScheduler', () => {
     await scheduler.ensureTopic();
 
     const received: KafkaMessage[] = [];
-    await broker.consume([RETRY_TOPIC], (message, ctx) => {
+    await broker.consume(['orders.retry.2s'], (message, ctx) => {
       received.push(message);
       return ctx.commit();
     }, { fromBeginning: false });
@@ -89,6 +88,7 @@ describe('RetryTopicScheduler', () => {
       topic: 'orders.created',
       key: 'ORD-00004',
       value: { orderId: 'ORD-00004', amount: 42 },
+      headers: { 'x-correlation-id': 'corr-123', tracestate: 'vendor=value' },
       partition: 0,
       offset: '1',
       timestamp: new Date().toISOString(),
@@ -100,16 +100,42 @@ describe('RetryTopicScheduler', () => {
 
     expect(received).toHaveLength(1);
     const message = received[0]!;
-    expect(message.topic).toBe('orders.retry');
+    expect(message.topic).toBe('orders.retry.2s');
     expect(message.key).toBe('ORD-00004');
     expect(message.headers?.['retry-count']).toBe('1');
     expect(message.headers?.['retry.original-topic']).toBe('orders.created');
+    // Original headers preserved, retry.* added, error metadata attached.
+    expect(message.headers?.['x-correlation-id']).toBe('corr-123');
+    expect(message.headers?.['tracestate']).toBe('vendor=value');
+    expect(message.headers?.['retry.error']).toBe('boom');
+    expect(message.headers?.['retry.error-type']).toBe('Error');
+    expect(message.headers?.['retry.delay-ms']).toBe('2000');
 
     const nextDeliverAt = Date.parse(message.headers?.['next-deliver-at'] as string);
-    expect(nextDeliverAt).toBeGreaterThan(before + 1_900);
-    expect(nextDeliverAt).toBeLessThan(before + 2_100);
+    // Jittered estimate: nominal 2000ms ±10%.
+    expect(nextDeliverAt).toBeGreaterThan(before + 1_700);
+    expect(nextDeliverAt).toBeLessThan(before + 2_300);
 
     expect(message.value).toEqual({ orderId: 'ORD-00004', amount: 42 });
+
+    await broker.disconnect();
+  });
+
+  it('escalates tier topics with prior deliveries', async () => {
+    const broker = brokerWithTopic();
+    await broker.connect();
+    const scheduler = new RetryTopicScheduler(broker);
+    await scheduler.ensureTopic();
+
+    expect(scheduler.tierTopics).toEqual([
+      'orders.retry.2s',
+      'orders.retry.10s',
+      'orders.retry.60s',
+    ]);
+    expect(scheduler.topicForRetry(0)).toBe('orders.retry.2s');
+    expect(scheduler.topicForRetry(1)).toBe('orders.retry.10s');
+    expect(scheduler.topicForRetry(2)).toBe('orders.retry.60s');
+    expect(scheduler.topicForRetry(9)).toBe('orders.retry.60s');
 
     await broker.disconnect();
   });
@@ -123,7 +149,10 @@ describe('RetryTopicScheduler', () => {
     expect(scheduler.maxDeliveries).toBe(3);
 
     await scheduler.ensureTopic();
-    expect(await broker.listTopics()).toContain('orders.retry');
+    const topics = await broker.listTopics();
+    expect(topics).toContain('orders.retry.2s');
+    expect(topics).toContain('orders.retry.10s');
+    expect(topics).toContain('orders.retry.60s');
 
     await broker.disconnect();
   });
@@ -154,12 +183,17 @@ describe('RetryTopicScheduler', () => {
     };
 
     await scheduler.schedule(source, new Error('first failure'), 0);
-    const parked = { ...source, topic: RETRY_TOPIC, headers: published[0]!.headers };
+    const parked = { ...source, topic: published[0]!.topic, headers: published[0]!.headers };
     await scheduler.requeue(parked, 1, Date.now() + 1_000);
-    const redelivered = { ...parked, headers: published[1]!.headers };
+    const redelivered = { ...parked, topic: published[1]!.topic, headers: published[1]!.headers };
     await scheduler.schedule(redelivered, new Error('second failure'), 1);
 
-    expect(published.map((entry) => entry.topic)).toEqual([RETRY_TOPIC, RETRY_TOPIC, RETRY_TOPIC]);
+    // Tier escalation: 2s on first schedule/requeue, 10s on the second.
+    expect(published.map((entry) => entry.topic)).toEqual([
+      'orders.retry.2s',
+      'orders.retry.2s',
+      'orders.retry.10s',
+    ]);
     expect(published.map((entry) => entry.headers?.['retry-count'])).toEqual(['1', '1', '2']);
     expect(published.map((entry) => entry.headers?.['retry.original-topic'])).toEqual([
       'payments.completed',

@@ -1,6 +1,6 @@
 # ADR-0003: Retry-topic delayed-requeue pattern
 
-- Status: Accepted
+- Status: Superseded by ADR-0006 (tiered fixed-delay retry topics)
 - Date: 2026-08-18
 
 ## Context

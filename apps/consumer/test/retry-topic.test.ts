@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { createBroker, type KafkaMessage } from '@typekafka/broker';
 import {
   DLQ_TOPIC,
-  RETRY_TOPIC,
   TOPIC_ORDER_CREATED,
   TOPIC_PAYMENT_COMPLETED,
   createSampleOrder,
@@ -33,9 +32,9 @@ async function handlerObservations(
   metric: Histogram<string>,
   topic: string,
 ): Promise<number> {
-  const values = (await metric.get()).values;
-  return values.find((v) => v.labels['topic'] === topic && v.labels['le'] === '+Inf')
-    ?.value ?? 0;
+  return (await metric.get()).values.find(
+    (v) => v.labels['topic'] === topic && v.labels['le'] === '+Inf',
+  )?.value ?? 0;
 }
 
 const noopLogger = {
@@ -49,7 +48,11 @@ const noopLogger = {
   child: () => noopLogger,
 } as unknown as AppLogger;
 
+// Short tier delays keep the suite fast; tier topic names derive from them:
+// orders.retry.50ms (delivery 1) and orders.retry.100ms (delivery 2, max).
 const RETRY_POLICY = { delaysMs: [50, 100], maxDeliveries: 2 };
+const TIER_1 = 'orders.retry.50ms';
+const TIER_2 = 'orders.retry.100ms';
 
 async function createRetryHarness() {
   const broker = createBroker({
@@ -60,7 +63,6 @@ async function createRetryHarness() {
   await broker.connect();
   await broker.createTopics([
     { name: TOPIC_ORDER_CREATED, numPartitions: 3 },
-    { name: RETRY_TOPIC, numPartitions: 3 },
     { name: DLQ_TOPIC, numPartitions: 3 },
   ]);
 
@@ -74,7 +76,7 @@ async function createRetryHarness() {
 
 function retryMessage(overrides?: Partial<KafkaMessage>): KafkaMessage<unknown> {
   return {
-    topic: RETRY_TOPIC,
+    topic: TIER_1,
     key: 'ORD-00001',
     value: createSampleOrder(1),
     headers: {
@@ -88,8 +90,8 @@ function retryMessage(overrides?: Partial<KafkaMessage>): KafkaMessage<unknown> 
   };
 }
 
-describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> schedule/DLQ -> commit)', () => {
-  it('processes a due retry message', async () => {
+describe('consumer retry topic pipeline (tiered topics -> parse -> retry -> schedule/DLQ -> commit)', () => {
+  it('processes a tier delivery immediately (no parking)', async () => {
     const { broker, dlq, scheduler } = await createRetryHarness();
 
     const handled: string[] = [];
@@ -108,16 +110,14 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
+    await broker.consume([TIER_1], runner, { manualCommit: true });
     await broker.consume([DLQ_TOPIC], (message, ctx) => {
       deadLettered.push(message);
       return ctx.commit();
     });
 
-    const msg = retryMessage({
-      headers: { 'retry-count': '1', 'next-deliver-at': new Date(Date.now() - 5).toISOString() },
-    });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
+    const msg = retryMessage();
+    await broker.produce(TIER_1, msg.value, { key: msg.key, headers: msg.headers });
     await sleep(30);
 
     expect(handled).toEqual(['ORD-00001']);
@@ -126,11 +126,11 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
     await broker.disconnect();
   });
 
-  it('re-queues a not-yet-due retry message and processes it once due', async () => {
+  it('does not park on a future next-deliver-at (tier encodes the wait, no requeue loop)', async () => {
     const { broker, dlq, scheduler } = await createRetryHarness();
 
     const handled: string[] = [];
-    const requeued: KafkaMessage[] = [];
+    const observed: KafkaMessage[] = [];
 
     const runner = createRetryTopicRunner(
       scheduler,
@@ -145,38 +145,73 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
-    // A second group observes the re-queued copies (the runner commits and the
-    // partition is freed instead of being blocked by an in-handler sleep).
-    await broker.consume(
-      [RETRY_TOPIC],
-      (message, ctx) => {
-        requeued.push(message);
-        return ctx.commit();
-      },
-      { fromBeginning: false },
-    );
+    await broker.consume([TIER_1], runner, { manualCommit: true });
+    // Observer group watches for any requeue copies (there must be none).
+    await broker.consume([TIER_1], (message, ctx) => {
+      observed.push(message);
+      return ctx.commit();
+    }, { fromBeginning: false });
 
-    const dueAt = new Date(Date.now() + 80).toISOString();
+    const farFuture = new Date(Date.now() + 3_600_000).toISOString();
     const msg = retryMessage({
-      headers: { 'retry-count': '1', 'next-deliver-at': dueAt },
+      headers: { 'retry-count': '1', 'next-deliver-at': farFuture },
     });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
-    await sleep(40);
+    await broker.produce(TIER_1, msg.value, { key: msg.key, headers: msg.headers });
+    await sleep(60);
 
-    // Not processed before its scheduled time, and it has already been
-    // re-queued (throttled) rather than holding the partition with a long sleep.
-    expect(handled).toEqual([]);
-    expect(requeued.length).toBeGreaterThan(0);
-    expect(requeued.some((m) => m.headers?.['retry-count'] === '1')).toBe(true);
-
-    await sleep(120);
+    // Processed immediately on its tier (the old design parked/requeued
+    // ~once per second for an hour — bounded by nothing).
     expect(handled).toEqual(['ORD-00001']);
+    expect(observed).toHaveLength(1); // only the original produce, no requeues
 
     await broker.disconnect();
   });
 
-  it('re-schedules an exhausted retry message still under max deliveries', async () => {
+  it('dead-letters immediately at max deliveries even with a future timestamp (bounded)', async () => {
+    const { broker, dlq, scheduler } = await createRetryHarness();
+
+    const deadLettered: KafkaMessage[] = [];
+    const runner = createRetryTopicRunner(
+      scheduler,
+      dlq,
+      {
+        parse: (value) => parseEvent('orders.created', value),
+        handler: async () => {
+          throw new Error('provider timed out');
+        },
+        attempts: 2,
+        baseDelayMs: 1,
+      },
+      noopLogger,
+    );
+    await broker.consume([TIER_2], runner, { manualCommit: true });
+    await broker.consume([DLQ_TOPIC], (message, ctx) => {
+      deadLettered.push(message);
+      return ctx.commit();
+    });
+
+    const msg = retryMessage({
+      topic: TIER_2,
+      headers: {
+        'retry-count': '2',
+        'next-deliver-at': new Date(Date.now() + 3_600_000).toISOString(),
+        'retry.original-topic': TOPIC_ORDER_CREATED,
+      },
+    });
+    await broker.produce(TIER_2, msg.value, { key: msg.key, headers: msg.headers });
+    await sleep(40);
+
+    expect(deadLettered).toHaveLength(1);
+    const entry = deadLettered[0]!.value as { attempts: number; originTopic?: string; topic: string };
+    expect(entry.attempts).toBe(2);
+    // True originating topic, not the tier topic it happened to arrive on.
+    expect(entry.originTopic).toBe(TOPIC_ORDER_CREATED);
+    expect(deadLettered[0]!.headers?.['dlq.original-topic']).toBe(TOPIC_ORDER_CREATED);
+
+    await broker.disconnect();
+  });
+
+  it('re-schedules an exhausted retry message onto the NEXT tier', async () => {
     const { broker, dlq, scheduler } = await createRetryHarness();
 
     const runner = createRetryTopicRunner(
@@ -192,21 +227,29 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
+    await broker.consume([TIER_1], runner, { manualCommit: true });
 
     const rescheduled: KafkaMessage[] = [];
-    await broker.consume([RETRY_TOPIC], (message, ctx) => {
+    await broker.consume([TIER_2], (message, ctx) => {
       rescheduled.push(message);
       return ctx.commit();
     }, { fromBeginning: false });
 
     const msg = retryMessage({
-      headers: { 'retry-count': '1', 'next-deliver-at': new Date(Date.now() - 5).toISOString() },
+      headers: {
+        'retry-count': '1',
+        'next-deliver-at': new Date(Date.now() - 5).toISOString(),
+        'retry.original-topic': TOPIC_ORDER_CREATED,
+      },
     });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
-    await sleep(30);
+    await broker.produce(TIER_1, msg.value, { key: msg.key, headers: msg.headers });
+    await sleep(40);
 
-    expect(rescheduled.some((m) => m.headers?.['retry-count'] === '2')).toBe(true);
+    expect(rescheduled).toHaveLength(1);
+    expect(rescheduled[0]!.topic).toBe(TIER_2);
+    expect(rescheduled[0]!.headers?.['retry-count']).toBe('2');
+    expect(rescheduled[0]!.headers?.['retry.original-topic']).toBe(TOPIC_ORDER_CREATED);
+    expect(rescheduled[0]!.headers?.['retry.error']).toContain('provider timed out');
 
     await broker.disconnect();
   });
@@ -229,16 +272,17 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
+    await broker.consume([TIER_2], runner, { manualCommit: true });
     await broker.consume([DLQ_TOPIC], (message, ctx) => {
       deadLettered.push(message);
       return ctx.commit();
     });
 
     const msg = retryMessage({
+      topic: TIER_2,
       headers: { 'retry-count': '2', 'next-deliver-at': new Date(Date.now() - 5).toISOString() },
     });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
+    await broker.produce(TIER_2, msg.value, { key: msg.key, headers: msg.headers });
     await sleep(30);
 
     expect(deadLettered).toHaveLength(1);
@@ -266,37 +310,33 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
+    await broker.consume([TIER_2], runner, { manualCommit: true });
 
     const msg = retryMessage({
+      topic: TIER_2,
       headers: {
         'retry-count': '2',
         'next-deliver-at': new Date(Date.now() - 5).toISOString(),
       },
     });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
+    await broker.produce(TIER_2, msg.value, { key: msg.key, headers: msg.headers });
     await sleep(30);
 
-    // One delivery: parse succeeds, so the message is counted as consumed.
-    expect(await counterValue(metrics.messagesConsumed, RETRY_TOPIC)).toBe(1);
-    // The handler fails attempt 1, so one retry is recorded before the final attempt.
-    expect(await counterValue(metrics.retriesTotal, RETRY_TOPIC)).toBe(1);
-    // At max deliveries (retry-count 2) the message dead-letters.
-    expect(await counterValue(metrics.dlqTotal, RETRY_TOPIC)).toBe(1);
-    // The handler is invoked once per attempt (2).
-    expect(await handlerObservations(metrics.handlerDurationSeconds, RETRY_TOPIC)).toBe(2);
+    expect(await counterValue(metrics.messagesConsumed, TIER_2)).toBe(1);
+    expect(await counterValue(metrics.retriesTotal, TIER_2)).toBe(1);
+    expect(await counterValue(metrics.dlqTotal, TIER_2)).toBe(1);
+    expect(await handlerObservations(metrics.handlerDurationSeconds, TIER_2)).toBe(2);
 
     await broker.disconnect();
   });
 
-  it('routes a parked payment to the payment handler via original-topic', async () => {
+  it('routes a tiered payment to the payment handler via original-topic', async () => {
     const { broker, dlq, scheduler } = await createRetryHarness();
 
     const paymentsHandled: string[] = [];
     const ordersHandled: string[] = [];
     const deadLettered: KafkaMessage[] = [];
 
-    // Topic-aware parse + handler, mirroring the wiring in apps/consumer.
     const runner = createRetryTopicRunner<OrderCreated | PaymentCompleted>(
       scheduler,
       dlq,
@@ -317,7 +357,7 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
       },
       noopLogger,
     );
-    await broker.consume([RETRY_TOPIC], runner, { manualCommit: true });
+    await broker.consume([TIER_1], runner, { manualCommit: true });
     await broker.consume([DLQ_TOPIC], (message, ctx) => {
       deadLettered.push(message);
       return ctx.commit();
@@ -333,11 +373,9 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
         'retry.original-topic': TOPIC_PAYMENT_COMPLETED,
       },
     });
-    await broker.produce(RETRY_TOPIC, msg.value, { key: msg.key, headers: msg.headers });
+    await broker.produce(TIER_1, msg.value, { key: msg.key, headers: msg.headers });
     await sleep(30);
 
-    // The parked payment is parsed as a payment and handled as one — not
-    // mis-parsed as an order (which would have landed it in the DLQ).
     expect(paymentsHandled).toEqual([samplePayment.orderId]);
     expect(ordersHandled).toEqual([]);
     expect(deadLettered).toHaveLength(0);
@@ -345,7 +383,7 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
     await broker.disconnect();
   });
 
-  it('source runner with retryScheduler schedules to the retry topic instead of DLQ', async () => {
+  it('source runner with retryScheduler schedules to the first tier instead of DLQ', async () => {
     const { broker, dlq, scheduler } = await createRetryHarness();
 
     const runner = createHandlerRunner(
@@ -365,7 +403,7 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
     await broker.consume([TOPIC_ORDER_CREATED], runner, { manualCommit: true });
 
     const scheduled: KafkaMessage[] = [];
-    await broker.consume([RETRY_TOPIC], (message, ctx) => {
+    await broker.consume([TIER_1], (message, ctx) => {
       scheduled.push(message);
       return ctx.commit();
     }, { fromBeginning: false });
@@ -378,11 +416,12 @@ describe('consumer retry topic pipeline (delayed-requeue -> parse -> retry -> sc
 
     const publisher = new TypedPublisher(broker);
     const oversized = createSampleOrder(3);
-    await publisher.publishOrder(oversized, { key: oversized.orderId }); // oversized -> retry topic
+    await publisher.publishOrder(oversized, { key: oversized.orderId });
 
     await sleep(50);
 
     expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]!.topic).toBe(TIER_1);
     expect(scheduled[0]!.headers?.['retry-count']).toBe('1');
     expect(scheduled[0]!.value).toMatchObject({ orderId: oversized.orderId });
     expect(deadLettered).toHaveLength(0);

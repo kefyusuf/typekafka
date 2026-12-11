@@ -11,10 +11,42 @@ export interface DlqEntry {
   attempts: number;
   failedAt: string;
   original: unknown;
+  /** True originating topic (for retry-topic DLQs: retry.original-topic, not the tier topic). */
+  originTopic?: string;
+  /** Original broker timestamp of the failed record, when available. */
+  timestamp?: string;
+  /** Original record headers, preserved for correlation/replay. */
+  headers?: Record<string, string | string[]>;
+  /** Consumer group that failed the record, when known. */
+  consumerGroup?: string;
+  /** Sanitized (truncated) stack trace of the failure, when available. */
+  errorStack?: string;
+  /** Sanitized cause chain message, when the error has a cause. */
+  errorCause?: string;
 }
 
 export interface DlqManagerOptions {
   topic?: string;
+  consumerGroup?: string;
+}
+
+export interface DeadLetterOptions {
+  consumerGroup?: string;
+  /** Override the originating topic (retry runner passes retry.original-topic). */
+  originTopic?: string;
+}
+
+function sanitizeStack(error: unknown): string | undefined {
+  if (!(error instanceof Error) || !error.stack) return undefined;
+  return error.stack.slice(0, 4000);
+}
+
+function sanitizeCause(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause === undefined || cause === null) return undefined;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return message.slice(0, 1000);
 }
 
 /**
@@ -46,12 +78,14 @@ export function toDlqSafeOriginal(value: unknown): unknown {
  */
 export class DlqManager {
   private readonly topic: string;
+  private readonly consumerGroup?: string;
 
   constructor(
     private readonly broker: IMessageBroker,
     options: DlqManagerOptions = {},
   ) {
     this.topic = options.topic ?? DLQ_TOPIC;
+    this.consumerGroup = options.consumerGroup;
   }
 
   get topicName(): string {
@@ -64,7 +98,14 @@ export class DlqManager {
     ]);
   }
 
-  async deadLetter(message: KafkaMessage<unknown>, error: unknown, attempts: number): Promise<void> {
+  async deadLetter(
+    message: KafkaMessage<unknown>,
+    error: unknown,
+    attempts: number,
+    options: DeadLetterOptions = {},
+  ): Promise<void> {
+    const originTopic = options.originTopic ?? message.topic ?? 'unknown';
+    const consumerGroup = options.consumerGroup ?? this.consumerGroup;
     const entry: DlqEntry = {
       topic: message.topic ?? 'unknown',
       partition: message.partition,
@@ -75,13 +116,20 @@ export class DlqManager {
       attempts,
       failedAt: new Date().toISOString(),
       original: toDlqSafeOriginal(message.value),
+      originTopic,
+      timestamp: message.timestamp,
+      headers: message.headers,
+      consumerGroup,
+      errorStack: sanitizeStack(error),
+      errorCause: sanitizeCause(error),
     };
 
     await this.broker.produce(this.topic, entry, {
       key: message.key ?? undefined,
       headers: {
-        'dlq.original-topic': message.topic ?? '',
+        'dlq.original-topic': originTopic,
         'dlq.error-type': entry.errorType,
+        ...(consumerGroup ? { 'dlq.consumer-group': consumerGroup } : {}),
       },
     });
   }
