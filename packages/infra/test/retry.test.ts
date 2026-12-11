@@ -33,6 +33,29 @@ describe('withRetry', () => {
     expect(onAttempt).toHaveBeenCalledTimes(2);
   });
 
+  it('stops immediately when shouldRetry rejects the error', async () => {
+    const task = vi.fn<() => Promise<string>>().mockRejectedValue(new Error('fatal validation'));
+    await expect(
+      withRetry(task, {
+        attempts: 5,
+        baseDelayMs: 0,
+        jitter: false,
+        shouldRetry: (e) => !(e instanceof Error && e.message.includes('fatal')),
+      }),
+    ).rejects.toThrow('fatal validation');
+    expect(task).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts the backoff wait when the signal fires', async () => {
+    const controller = new AbortController();
+    const task = vi.fn<() => Promise<string>>().mockRejectedValue(new Error('boom'));
+    const onAttempt = () => controller.abort();
+    await expect(
+      withRetry(task, { attempts: 5, baseDelayMs: 60_000, jitter: false, signal: controller.signal }, onAttempt),
+    ).rejects.toThrow();
+    expect(task).toHaveBeenCalledTimes(1);
+  });
+
   it('honors attempts of at least 1', async () => {
     const task = vi.fn<() => Promise<string>>().mockRejectedValue(new Error('boom'));
 

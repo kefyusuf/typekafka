@@ -1,34 +1,66 @@
 import { describe, expect, it } from 'vitest';
-import { createIdempotencyFilter } from '../src/idempotency.js';
+import {
+  createIdempotencyFilter,
+  IdempotencyFilter,
+  InMemoryIdempotencyStore,
+} from '../src/idempotency.js';
 
-describe('createIdempotencyFilter', () => {
-  it('reports an unseen eventId as not duplicate', () => {
+describe('IdempotencyFilter (async store contract)', () => {
+  it('claims an unseen key and reports in-flight as taken', async () => {
     const filter = createIdempotencyFilter();
-    expect(filter.isDuplicate('evt-1')).toBe(false);
+    await expect(filter.tryAcquire('g', 'orders.created', 'evt-1')).resolves.toBe(true);
+    // Second concurrent claim loses (atomic check-and-set).
+    await expect(filter.tryAcquire('g', 'orders.created', 'evt-1')).resolves.toBe(false);
   });
 
-  it('reports a marked eventId as duplicate until evicted', () => {
+  it('completed keys stay taken; scoping separates group/topic/event', async () => {
     const filter = createIdempotencyFilter();
-    expect(filter.isDuplicate('evt-1')).toBe(false);
-    filter.mark('evt-1');
-    expect(filter.isDuplicate('evt-1')).toBe(true);
-    // A different eventId is still unseen.
-    expect(filter.isDuplicate('evt-2')).toBe(false);
+    await filter.tryAcquire('g1', 'orders.created', 'evt-1');
+    await filter.complete('g1', 'orders.created', 'evt-1');
+    await expect(filter.tryAcquire('g1', 'orders.created', 'evt-1')).resolves.toBe(false);
+    // Different group or topic or event -> independent claim.
+    await expect(filter.tryAcquire('g2', 'orders.created', 'evt-1')).resolves.toBe(true);
+    await expect(filter.tryAcquire('g1', 'payments.completed', 'evt-1')).resolves.toBe(true);
+    await expect(filter.tryAcquire('g1', 'orders.created', 'evt-2')).resolves.toBe(true);
   });
 
-  it('evicts the oldest entry beyond maxSize (FIFO bound)', () => {
-    const filter = createIdempotencyFilter({ maxSize: 1 });
-    filter.mark('a');
-    expect(filter.isDuplicate('a')).toBe(true);
-    filter.mark('b');
-    // 'a' was evicted when 'b' was inserted past the bound.
-    expect(filter.isDuplicate('a')).toBe(false);
-    expect(filter.isDuplicate('b')).toBe(true);
+  it('release drops the claim so a redelivery can re-acquire', async () => {
+    const filter = createIdempotencyFilter();
+    await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(true);
+    await filter.release('g', 't', 'e1');
+    await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(true);
   });
 
-  it('treats entries older than ttlMs as unseen', () => {
-    const filter = createIdempotencyFilter({ ttlMs: 10 });
-    filter.mark('evt-ttl');
-    expect(filter.isDuplicate('evt-ttl')).toBe(true);
+  it('evicts completed entries beyond maxEntries (bounded store)', async () => {
+    const filter = createIdempotencyFilter({ maxEntries: 2 });
+    for (const id of ['a', 'b']) {
+      await filter.tryAcquire('g', 't', id);
+      await filter.complete('g', 't', id);
+    }
+    await filter.tryAcquire('g', 't', 'c');
+    await filter.complete('g', 't', 'c');
+    // Oldest completed (a) evicted; b and c still held.
+    await expect(filter.tryAcquire('g', 't', 'a')).resolves.toBe(true);
+    await expect(filter.tryAcquire('g', 't', 'c')).resolves.toBe(false);
+  });
+
+  it('treats entries older than ttlMs (by injected clock) as absent', async () => {
+    let now = 1_000;
+    const filter = new IdempotencyFilter(
+      new InMemoryIdempotencyStore({ ttlMs: 10, now: () => now }),
+    );
+    await filter.tryAcquire('g', 't', 'e1');
+    await filter.complete('g', 't', 'e1');
+    await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(false);
+    now += 11;
+    await expect(filter.tryAcquire('g', 't', 'e1')).resolves.toBe(true);
+  });
+
+  it('concurrent Promise.all claims have exactly one winner', async () => {
+    const filter = createIdempotencyFilter();
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => filter.tryAcquire('g', 't', 'e1')),
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
   });
 });

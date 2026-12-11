@@ -1,7 +1,6 @@
 import { createBroker, type Disposer } from '@typekafka/broker';
 import {
   DLQ_TOPIC,
-  RETRY_TOPIC,
   TELEMETRY_TOPIC,
   TOPIC_ORDER_CREATED,
   TOPIC_PAYMENT_COMPLETED,
@@ -85,7 +84,11 @@ async function main(): Promise<void> {
     { name: TOPIC_ORDER_CREATED, numPartitions: 3 },
     { name: TOPIC_PAYMENT_COMPLETED, numPartitions: 3 },
     { name: DLQ_TOPIC, numPartitions: 3 },
-    { name: RETRY_TOPIC, numPartitions: 3 },
+    // Tiered fixed-delay retry topics (orders.retry.2s/.10s/.60s) — the tier
+    // encodes the wait, so retry consumption never sleeps/parks.
+    ...(retryScheduler
+      ? retryScheduler.tierTopics.map((name) => ({ name, numPartitions: 3 }))
+      : []),
     { name: TELEMETRY_TOPIC, numPartitions: 3 },
   ]);
   await dlq.ensureTopic();
@@ -120,7 +123,10 @@ async function main(): Promise<void> {
   // error) is retried and, if it keeps failing, dead-lettered instead of
   // wedging its partition with infinite redelivery. The handler only logs and
   // emits the `payment-recorded` telemetry event.
-  const paymentHandler = async (payment: PaymentCompleted): Promise<void> => {
+  const paymentHandler = async (
+    payment: PaymentCompleted,
+    meta: { partition: number; offset: string },
+  ): Promise<void> => {
     logger.info(
       {
         eventId: payment.eventId,
@@ -135,8 +141,9 @@ async function main(): Promise<void> {
       topic: TOPIC_PAYMENT_COMPLETED,
       eventId: payment.eventId,
       orderId: payment.orderId,
-      partition: -1,
-      offset: '0',
+      // Real broker coordinates of the consumed record (was hardcoded -1/'0').
+      partition: meta.partition,
+      offset: meta.offset,
       message: `Payment ${payment.amountCents} cents (${payment.method}) recorded`,
       concept: 'consumer-group',
     });
@@ -159,19 +166,48 @@ async function main(): Promise<void> {
     logger,
   );
 
+  // Retry-topic runner (confluent-only, D11): consumes the tiered retry
+  // topics, escalating tier until max deliveries, then DLQ. It is
+  // topic-aware — `retry.original-topic` says which schema to parse with.
+  const retryTopicRunner = retryScheduler
+    ? createRetryTopicRunner<OrderCreated | PaymentCompleted>(
+        retryScheduler,
+        dlq,
+        {
+          parse: (value, originalTopic) =>
+            originalTopic === TOPIC_PAYMENT_COMPLETED
+              ? parseEvent('payments.completed', value)
+              : parseEvent('orders.created', value),
+          handler: async (payload, meta) => {
+            if (payload.type === 'payment.completed') {
+              return paymentHandler(payload, meta);
+            }
+            return notificationHandler(payload as OrderCreated);
+          },
+          attempts: 2,
+          baseDelayMs: 50,
+          telemetry,
+          metrics,
+          groupId: config.consumerGroupId,
+          idempotency,
+        },
+        logger,
+      )
+    : undefined;
+
+  // ONE consumer subscribed to all pipeline topics (previously three
+  // consumers shared one groupId across disjoint subscriptions, causing
+  // stop-the-world rebalance pathologies). Dispatch is by source topic.
+  const retryTierTopics = retryScheduler ? retryScheduler.tierTopics : [];
   const disposers: Disposer[] = [
     await broker.consume(
-      [TOPIC_ORDER_CREATED],
-      runner,
-      {
-        groupId: config.consumerGroupId,
-        fromBeginning: config.consumerFromBeginning,
-        manualCommit: true,
+      [TOPIC_ORDER_CREATED, TOPIC_PAYMENT_COMPLETED, ...retryTierTopics],
+      async (message, context) => {
+        if (message.topic === TOPIC_ORDER_CREATED) return runner(message, context);
+        if (message.topic === TOPIC_PAYMENT_COMPLETED) return paymentRunner(message, context);
+        if (retryTopicRunner) return retryTopicRunner(message, context);
+        throw new Error(`no handler wired for topic ${message.topic}`);
       },
-    ),
-    await broker.consume(
-      [TOPIC_PAYMENT_COMPLETED],
-      paymentRunner,
       {
         groupId: config.consumerGroupId,
         fromBeginning: config.consumerFromBeginning,
@@ -179,47 +215,6 @@ async function main(): Promise<void> {
       },
     ),
   ];
-
-  // Retry-topic consumer: re-processes parked/scheduled orders.retry messages,
-  // escalating delay until max deliveries, then DLQ. It is topic-aware — the
-  // `retry.original-topic` header tells it which schema to parse a parked
-  // message with, so a parked `payments.completed` is retried/processed as a
-  // payment (not mis-parsed as an order). Confluent-only (D11).
-  if (config.driver === 'confluent' && retryScheduler) {
-    disposers.push(
-      await broker.consume(
-        [RETRY_TOPIC],
-        createRetryTopicRunner<OrderCreated | PaymentCompleted>(
-          retryScheduler,
-          dlq,
-          {
-            parse: (value, originalTopic) =>
-              originalTopic === TOPIC_PAYMENT_COMPLETED
-                ? parseEvent('payments.completed', value)
-                : parseEvent('orders.created', value),
-            handler: async (payload) => {
-              if (payload.type === 'payment.completed') {
-                return paymentHandler(payload);
-              }
-              return notificationHandler(payload as OrderCreated);
-            },
-            attempts: 2,
-            baseDelayMs: 50,
-            telemetry,
-            metrics,
-            groupId: config.consumerGroupId,
-            idempotency,
-          },
-          logger,
-        ),
-        {
-          groupId: config.consumerGroupId,
-          fromBeginning: config.consumerFromBeginning,
-          manualCommit: true,
-        },
-      ),
-    );
-  }
 
   logger.info('consumers running - press Ctrl+C to stop');
 

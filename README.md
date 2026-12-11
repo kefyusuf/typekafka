@@ -164,7 +164,7 @@ The runners (`createHandlerRunner`, `createRetryTopicRunner`) wrap a single doma
 
 1. **parse** — validates the raw payload against the topic's Zod schema. Invalid messages go straight to the DLQ (`DlqManager.deadLetter`).
 2. **retry (in-process)** — transient failures are retried with exponential backoff + full jitter (`withRetry` in `packages/infra/src/retry.ts`). The confluent pipeline uses `attempts: 2`; in-memory uses `attempts: 3` (then DLQ).
-3. **retry topic** — on exhaustion (confluent only), the message is published to `orders.retry` with `retry-count`, `next-deliver-at` (ISO), and `retry.original-topic` headers (`RetryTopicScheduler` in `packages/infra/src/retry-topic.ts`). Escalating delays `[2s, 10s, 60s]`, max 3 deliveries (`retry-count >= 3`). The retry-topic consumer requeues not-yet-due messages after a bounded wait (up to 1s), commits only after successful requeue, and processes due ones (`createRetryTopicRunner` in `apps/consumer/src/retry-runner.ts`); the retry topic carries JSON (not Avro).
+3. **retry topic** — on exhaustion (confluent only), the message is published to a **tiered fixed-delay retry topic** (`orders.retry.2s`, then `.10s`, then `.60s` — see ADR-0006) with `retry-count`, jittered `next-deliver-at` (ISO), and `retry.original-topic` headers, preserving the original message headers (`RetryTopicScheduler` in `packages/infra/src/retry-topic.ts`). The tier encodes the wait, so the retry consumer (`createRetryTopicRunner` in `apps/consumer/src/retry-runner.ts`) processes deliveries immediately — no in-handler parking sleep, no requeue loops; at max 3 deliveries (`retry-count >= 3`, checked before any scheduling) the message dead-letters attributed to its true originating topic. The retry topics carry JSON (not Avro).
 4. **dlq** — reached only after max retry-topic deliveries (or parse failure). The message is written to `orders.dlq` with diagnostics (`error`, `errorType`, `attempts`, `failedAt`) plus the original payload and headers (`dlq.original-topic`, `dlq.error-type`).
 5. **commit** — the offset is committed on success, successful retry-topic scheduling, or successful DLQ write; failed DLQ publication leaves the source offset uncommitted to avoid silent message loss.
 
@@ -406,7 +406,7 @@ await publisher.publish('orders.created', payment);     // ❌ compile error
 | `payments.completed` | `PaymentCompleted` | Payment captured for an order |
 | `customers` | `CustomerUpdated` | Full-state per-customer changelog — compacted topic, key = `customerId`, latest record wins, null value = tombstone (delete) |
 | `orders.dlq` | `DlqEntry` | Failed messages (parse failure or handler exhaustion) |
-| `orders.retry` | Original payload + headers | Scheduled retries — `retry-count` + `next-deliver-at` headers, escalating delay, max 3 deliveries → DLQ. JSON codec. |
+| `orders.retry.2s` / `.10s` / `.60s` | Original payload + headers | Tiered scheduled retries — escalating fixed delays, max 3 deliveries → DLQ. JSON codec. |
 | `telemetry.events` | `TelemetryEvent` | Per-step pipeline telemetry for the live flow tracker |
 
 The sample generators (`packages/domain/src/sample/sample-events.ts`) create deterministic, spec-compliant events. Every third order is deliberately **oversized** (> 100 000 cents) so the notification handler's simulated provider timeout fires — demonstrating the retry + DLQ pipeline. Payment events mirror each order (`orderId`, `amountCents`, `method`).
@@ -425,7 +425,7 @@ type TelemetryEventType =
   | 'parsed'          // payload passed Zod validation
   | 'retrying'        // handler failed, backing off
   | 'retry-parked'    // retry message held until next-deliver-at
-  | 'retry-scheduled' // published to the retry topic (orders.retry)
+  | 'retry-scheduled' // published to a tiered retry topic (orders.retry.*)
   | 'dead-lettered'   // exhausted retries → DLQ
   | 'committed'       // offset committed after success
   | 'payment-recorded'// payments.completed processed

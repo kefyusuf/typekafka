@@ -8,7 +8,14 @@ export const TOPIC_PAYMENT_COMPLETED = 'payments.completed';
 export const CUSTOMER_TOPIC = 'customers';
 
 export const DLQ_TOPIC = 'orders.dlq';
+/**
+ * Base name of the retry topic family. Delayed retries live on tiered
+ * fixed-delay topics (`orders.retry.2s`, `.10s`, `.60s`) instead of a
+ * single topic with in-consumer parking sleeps: the tier encodes the wait,
+ * so consumption never blocks a partition on a timer.
+ */
 export const RETRY_TOPIC = 'orders.retry';
+export const RETRY_TIER_TOPICS = ['orders.retry.2s', 'orders.retry.10s', 'orders.retry.60s'] as const;
 
 export type { OrderCreated, OrderItem } from './order-created.js';
 export type { PaymentCompleted } from './payment-completed.js';

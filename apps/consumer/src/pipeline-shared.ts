@@ -1,4 +1,9 @@
-import type { AppLogger, DlqManager, TelemetryClient } from '@typekafka/infra';
+import type {
+  AppLogger,
+  DeadLetterOptions,
+  DlqManager,
+  TelemetryClient,
+} from '@typekafka/infra';
 import type { KafkaMessage } from '@typekafka/broker';
 import type { Counter, Histogram } from 'prom-client';
 import { withRetry } from '@typekafka/infra';
@@ -39,6 +44,8 @@ export interface RunHandlerWithRetryArgs<T> {
   logger: AppLogger;
   /** Log message emitted on each retry attempt (varies by runner). */
   retryLogMessage: string;
+  /** Permanent-error predicate forwarded to withRetry (fail fast to retry-topic/DLQ). */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
 /**
@@ -57,6 +64,7 @@ export async function runHandlerWithRetry<T>({
   telemetry,
   logger,
   retryLogMessage,
+  shouldRetry,
 }: RunHandlerWithRetryArgs<T>): Promise<void> {
   await withRetry(
     async () => {
@@ -69,7 +77,7 @@ export async function runHandlerWithRetry<T>({
           .observe((performance.now() - startedAt) / 1000);
       }
     },
-    { attempts, baseDelayMs },
+    { attempts, baseDelayMs, ...(shouldRetry ? { shouldRetry } : {}) },
     (state, error) => {
       metrics?.retriesTotal.labels({ topic: message.topic }).inc();
       void telemetry?.emit({
@@ -108,9 +116,10 @@ export async function safeDeadLetter(
   error: unknown,
   attempts: number,
   logger: AppLogger,
+  options?: DeadLetterOptions,
 ): Promise<void> {
   try {
-    await dlq.deadLetter(message, error, attempts);
+    await dlq.deadLetter(message, error, attempts, options);
   } catch (dlqErr) {
     logger.error(
       {

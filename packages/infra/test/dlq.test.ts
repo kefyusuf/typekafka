@@ -58,6 +58,50 @@ describe('DlqManager', () => {
     await broker.disconnect();
   });
 
+  it('records origin topic, headers, timestamp, group and sanitized stack/cause', async () => {
+    const broker = brokerWithTopic();
+    await broker.connect();
+    await broker.createTopics([{ name: DLQ_TOPIC, numPartitions: 1 }]);
+    const dlq = new DlqManager(broker);
+
+    const deadLettered: KafkaMessage[] = [];
+    await broker.consume([DLQ_TOPIC], (message, ctx) => {
+      deadLettered.push(message);
+      return ctx.commit();
+    });
+
+    const cause = new Error('connection reset');
+    const error = new Error('provider timed out', { cause });
+    await dlq.deadLetter(
+      {
+        topic: 'orders.retry.60s',
+        key: 'ORD-5',
+        value: { orderId: 'ORD-5' },
+        headers: { 'retry-count': '3', 'x-correlation-id': 'corr-9' },
+        partition: 2,
+        offset: '41',
+        timestamp: '1796990000000',
+      },
+      error,
+      3,
+      { consumerGroup: 'notification-service', originTopic: 'orders.created' },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(deadLettered).toHaveLength(1);
+    const entry = deadLettered[0]!.value as Record<string, unknown>;
+    expect(entry['originTopic']).toBe('orders.created');
+    expect(entry['timestamp']).toBe('1796990000000');
+    expect(entry['headers']).toEqual({ 'retry-count': '3', 'x-correlation-id': 'corr-9' });
+    expect(entry['consumerGroup']).toBe('notification-service');
+    expect(entry['errorCause']).toBe('connection reset');
+    expect(String(entry['errorStack'])).toContain('provider timed out');
+    expect(deadLettered[0]!.headers?.['dlq.original-topic']).toBe('orders.created');
+    expect(deadLettered[0]!.headers?.['dlq.consumer-group']).toBe('notification-service');
+
+    await broker.disconnect();
+  });
+
   it('embeds raw bytes that failed deserialization as a base64 marker', async () => {
     const broker = brokerWithTopic();
     await broker.connect();
