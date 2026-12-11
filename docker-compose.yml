@@ -27,7 +27,7 @@ services:
       # Topics are created by the app's admin client, not auto-created.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     # NOTE: `read_only` is intentionally omitted here. The apache/kafka
     # entrypoint regenerates /opt/kafka/config at startup, which requires a
     # writable root filesystem; the other hardening (cap_drop, no-new-privileges,
@@ -54,7 +54,7 @@ services:
     image: provectuslabs/kafka-ui:v0.7.2
     container_name: typekafka-ui
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
@@ -66,22 +66,23 @@ services:
       KAFKA_CLUSTERS_1_BOOTSTRAPSERVERS: kafka-b:9092
       KAFKA_CLUSTERS_1_SCHEMAREGISTRY_URL: ${KAFKA_UI_SCHEMAREGISTRY_URL:-http://localhost:8081}
       # Secured cluster (SASL_SSL) — listed as down until `--profile security`
-      # brings up kafka-secured and populates the truststore on the
-      # `security-certs` volume. Matches the mirror cluster pattern above.
+      # brings up kafka-secured and exports the public CA cert (ca.pem ONLY)
+      # to the shared `security-certs` volume. Connects as the scoped,
+      # READ-ONLY `User:ui` principal provisioned by security-init — never as
+      # the admin superuser (the previous posture).
       KAFKA_CLUSTERS_2_NAME: secured
       KAFKA_CLUSTERS_2_BOOTSTRAPSERVERS: kafka-secured:9095
       KAFKA_CLUSTERS_2_SECURITY_PROTOCOL: SASL_SSL
       KAFKA_CLUSTERS_2_SASL_MECHANISM: PLAIN
-      KAFKA_CLUSTERS_2_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}";'
+      KAFKA_CLUSTERS_2_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.plain.PlainLoginModule required username="ui" password="${KAFKA_UI_PASSWORD:-ui-secret}";'
       KAFKA_CLUSTERS_2_SSL_TRUSTSTORE_CERTS: /certs/ca.pem
-      # kafka-ui is open by default (no login). The built-in login-form auth is
-      # opt-in: uncomment the three lines below AND set KAFKA_UI_AUTH_TYPE=LOGIN_FORM
-      # in .env (default creds admin/admin) to enable it. Note: the provectuslabs
-      # kafka-ui login form does not persist a session in this image, so leaving it
-      # open is the reliable choice for local/manual testing.
-      # AUTH_TYPE: ${KAFKA_UI_AUTH_TYPE:-LOGIN_FORM}
-      # AUTH_LOGIN_FORM_USERNAME: ${KAFKA_UI_USERNAME:-admin}
-      # AUTH_LOGIN_FORM_PASSWORD: ${KAFKA_UI_PASSWORD:-admin}
+      # kafka-ui posture (explicit): the UI itself has NO login by default in
+      # this image, so exposure is controlled at the network layer instead —
+      # the host port binds 127.0.0.1 only (see `ports` above) and the broker
+      # connection uses the least-privilege read-only User:ui. Do NOT publish
+      # this port beyond localhost. If you need UI login, set AUTH_TYPE=
+      # LOGIN_FORM plus AUTH_LOGIN_FORM_USERNAME/PASSWORD in .env (note the
+      # provectuslabs login form does not persist a session in this image).
     volumes:
       - security-certs:/certs:ro
     read_only: true
@@ -109,7 +110,7 @@ services:
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     read_only: true
     tmpfs:
       - /tmp
@@ -161,7 +162,7 @@ services:
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     ports:
       # Host 9092 is taken by the primary; 9094 exposes kafka-b for checks.
-      - "9094:9092"
+      - "127.0.0.1:9094:9092"
     read_only: true
     tmpfs:
       - /tmp
@@ -210,18 +211,49 @@ services:
   # security-init is a one-shot job that grants the app user ACLs and gates the
   # secured apps. All run only with: docker compose --profile security up
 
+  security-certs-init:
+    # One-shot: provisions the broker keystore/JAAS into the BROKER-ONLY
+    # `security-broker-certs` volume (0600, appuser-owned) and exports ONLY
+    # the public CA certificate to the shared `security-certs` volume.
+    # The broker itself therefore never runs as root and client containers
+    # (producer-secured, consumer-secured, kafka-ui) can never read the
+    # broker private key or passwords. Runs only with `--profile security`.
+    image: apache/kafka:3.7.0
+    container_name: typekafka-security-certs-init
+    profiles: ["security"]
+    entrypoint: ["/bin/sh", "/tmp/security/certs-init.sh"]
+    volumes:
+      - ./compose/security/certs-init.sh:/tmp/security/certs-init.sh:ro
+      - security-broker-certs:/broker-certs
+      - security-certs:/shared-certs
+    environment:
+      KAFKA_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:-admin-secret}
+      BROKER_SASL_APP_PASSWORD: ${BROKER_SASL_APP_PASSWORD:-app-secret}
+      KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:-ui-secret}
+      KAFKA_SSL_STORE_PASSWORD: ${KAFKA_SSL_STORE_PASSWORD:-changeit}
+    # Root only for the one-shot file chown to appuser (uid 1000) and for
+    # writing volumes that may pre-exist appuser-owned; every other
+    # capability is dropped. (The image defaults to USER appuser, hence the
+    # explicit 0:0.)
+    user: "0:0"
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "DAC_OVERRIDE"]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
   kafka-secured:
-    # SASL_SSL-secured KRaft cluster (PLAIN auth + AclAuthorizer, topic ACLs).
-    # Self-signed certs are generated inside the container by the entrypoint
-    # (keytool, Windows-safe — no host scripts).
+    # SASL_SSL-secured KRaft cluster (PLAIN auth + StandardAuthorizer,
+    # topic ACLs). Runs directly as the image's non-root `appuser` (uid
+    # 1000): keystore/JAAS come from the broker-only volume provisioned by
+    # security-certs-init (mounted at the image's expected secrets path).
     image: apache/kafka:3.7.0
     container_name: typekafka-kafka-secured
     profiles: ["security"]
-    entrypoint: ["/bin/sh", "/tmp/security/kafka-entrypoint.sh"]
     volumes:
-      - ./compose/security/kafka-entrypoint.sh:/tmp/security/kafka-entrypoint.sh:ro
-      - ./compose/security/admin-client.properties:/tmp/security/admin-client.properties:ro
-      - security-certs:/tmp/certs
+      - security-broker-certs:/etc/kafka/secrets:ro
+    depends_on:
+      security-certs-init:
+        condition: service_completed_successfully
     environment:
       KAFKA_NODE_ID: "3"
       KAFKA_PROCESS_ROLES: broker,controller
@@ -257,7 +289,13 @@ services:
       KAFKA_SSL_KEYSTORE_CREDENTIALS: keystore_creds
       KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/truststore.p12
       KAFKA_SSL_TRUSTSTORE_TYPE: PKCS12
-      KAFKA_SSL_TRUSTSTORE_PASSWORD: changeit  # demo keystore password (non-production; replace with a real keystore)
+      # Demo keystore password (env-overridable; must match security-certs-init).
+      KAFKA_SSL_TRUSTSTORE_PASSWORD: ${KAFKA_SSL_STORE_PASSWORD:-changeit}
+      # SASL passwords: the JAAS file is generated by security-certs-init from
+      # these same variables (validation rejects JAAS-unsafe characters).
+      KAFKA_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:-admin-secret}
+      BROKER_SASL_APP_PASSWORD: ${BROKER_SASL_APP_PASSWORD:-app-secret}
+      KAFKA_UI_PASSWORD: ${KAFKA_UI_PASSWORD:-ui-secret}
       KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/kafka_jaas.conf"
       # KRaft stores ACLs in the __cluster_metadata log via the StandardAuthorizer
       # (KIP-801) — the legacy AclAuthorizer is ZooKeeper-based and NPEs in KRaft.
@@ -267,18 +305,14 @@ services:
       KAFKA_SUPER_USERS: User:admin;User:ANONYMOUS
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
     ports:
-      - "9095:9095"
-    # Started as root only so the entrypoint can generate the PKCS12 keystore
-    # + JAAS into the `security-certs` volume (Docker mounts it root-owned) and
-    # chown those paths to the image's non-root `appuser`. The entrypoint then
-    # drops privileges (`su appuser`) so the long-running broker process itself
-    # runs as the non-root user, not root. For production, use a
-    # pre-provisioned keystore + a non-root user and drop this override.
-    user: "0:0"
-    read_only: true
+      - "127.0.0.1:9095:9095"
+    # Runs directly as appuser (uid 1000): certs-init already chowned the
+    # broker-only volume contents to this user. `read_only` is omitted (like
+    # the primary kafka service): the image entrypoint regenerates
+    # /opt/kafka/config at startup and fails on a read-only rootfs.
+    user: "1000:1000"
     tmpfs:
       - /tmp
-      - /etc/kafka/secrets
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     deploy:
@@ -287,7 +321,9 @@ services:
           cpus: "1.0"
           memory: "1G"
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9095 --command-config /tmp/security/admin-client.properties --list >/dev/null 2>&1"]
+      # Admin client properties are generated on the fly from this container's
+      # own env (no password file is stored in the repo or the image).
+      test: ["CMD-SHELL", "printf 'security.protocol=SASL_SSL\\nsasl.mechanism=PLAIN\\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"admin\" password=\"%s\";\\nssl.truststore.location=/etc/kafka/secrets/truststore.p12\\nssl.truststore.type=PKCS12\\nssl.truststore.password=%s\\n' \"$$KAFKA_ADMIN_PASSWORD\" \"$$KAFKA_SSL_TRUSTSTORE_PASSWORD\" > /tmp/admin-client.properties && /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9095 --command-config /tmp/admin-client.properties --list >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -298,11 +334,14 @@ services:
     image: apache/kafka:3.7.0
     container_name: typekafka-security-init
     profiles: ["security"]
-    entrypoint: ["/bin/sh", "/tmp/security/provision-acls.sh"]
+    entrypoint: ["/bin/sh", "/tmp/security/security-init.sh"]
     volumes:
+      - ./compose/security/security-init.sh:/tmp/security/security-init.sh:ro
       - ./compose/security/provision-acls.sh:/tmp/security/provision-acls.sh:ro
-      - ./compose/security/admin-client.properties:/tmp/security/admin-client.properties:ro
-      - security-certs:/tmp/certs:ro
+      - security-certs:/certs:ro
+    environment:
+      # Generates admin-client.properties at runtime (never stored in repo).
+      KAFKA_ADMIN_PASSWORD: ${KAFKA_ADMIN_PASSWORD:-admin-secret}
     read_only: true
     tmpfs:
       - /tmp
@@ -392,7 +431,7 @@ services:
       dockerfile: apps/web/Dockerfile
     container_name: typekafka-web
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       BROKER_DRIVER: confluent
       BROKER_BROKERS: kafka:9092
@@ -437,7 +476,7 @@ services:
       dockerfile: apps/customer-view/Dockerfile
     container_name: typekafka-customer-view
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     environment:
       BROKER_DRIVER: confluent
       BROKER_BROKERS: kafka:9092
@@ -551,7 +590,7 @@ services:
     volumes:
       - ./compose/observability/otel-collector.yaml:/etc/otel-collector.yaml:ro
     ports:
-      - "4318:4318"
+      - "127.0.0.1:4318:4318"
     profiles: ["observability"]
     read_only: true
     tmpfs:
@@ -573,7 +612,7 @@ services:
       - ./compose/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     profiles: ["observability"]
     read_only: true
     tmpfs:
@@ -591,7 +630,7 @@ services:
     image: grafana/grafana:11.1.0
     container_name: typekafka-grafana
     ports:
-      - "3002:3000" # host 3000 is taken by the web app
+      - "127.0.0.1:3002:3000" # host 3000 is taken by the web app
     volumes:
       - ./compose/observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./compose/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -612,6 +651,10 @@ services:
           memory: "512M"
 
 volumes:
+  # Shared with clients: contains ONLY the public CA certificate (ca.pem).
   security-certs:
+  # Broker-private only (keystore.p12, *_creds, kafka_jaas.conf): mounted
+  # exclusively into security-certs-init and kafka-secured.
+  security-broker-certs:
   prometheus-data:
   grafana-data:
