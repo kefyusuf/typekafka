@@ -1,4 +1,5 @@
 import type { KafkaJS } from '@confluentinc/kafka-javascript';
+import { SpanKind } from '@opentelemetry/api';
 import type { IMessageBroker } from '../port.js';
 import type {
   ConsumeContext,
@@ -319,10 +320,15 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
   ): Promise<ProduceResult> {
     try {
       return await withSpan(
-        'produce',
+        `publish ${topic}`,
         {
-          'messaging.system': 'kafka',
-          'messaging.destination': topic,
+          kind: SpanKind.PRODUCER,
+          attributes: {
+            'messaging.system': 'kafka',
+            'messaging.destination.name': topic,
+            'messaging.operation.type': 'publish',
+            'messaging.operation.name': 'publish',
+          },
         },
         async () => {
           const producer = await this.getProducer();
@@ -370,10 +376,11 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
     }
 
     const manualCommit = options.manualCommit ?? false;
+    const groupId = options.groupId ?? this.defaultGroupId();
     const consumer = this.kafka!.consumer({
       'isolation.level': 'read_committed',
       kafkaJS: {
-        groupId: options.groupId ?? this.defaultGroupId(),
+        groupId,
         fromBeginning: options.fromBeginning ?? true,
         autoCommit: !manualCommit,
         allowAutoTopicCreation: false,
@@ -426,12 +433,19 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
         const headers = fromKafkaHeaders(message.headers);
         const parentContext = extractParentContext(headers);
         await withSpan(
-          'consume',
+          `process ${topic}`,
           {
-            'messaging.destination': topic,
-            topic,
-            partition,
-            offset: message.offset,
+            kind: SpanKind.CONSUMER,
+            attributes: {
+              'messaging.system': 'kafka',
+              'messaging.destination.name': topic,
+              'messaging.consumer.group.name': groupId,
+              'messaging.operation.type': 'process',
+              'messaging.operation.name': 'process',
+              'messaging.kafka.offset': message.offset,
+              'messaging.kafka.destination.partition': partition,
+            },
+            parentContext,
           },
           async () => {
             let value: T;
@@ -465,7 +479,6 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
             };
             await handler(kafkaMessage, context);
           },
-          parentContext,
         );
       },
       });
@@ -534,11 +547,15 @@ export class ConfluentKafkaAdapter implements IMessageBroker {
         produce: async <T>(topic: string, value: T, produceOptions: ProduceOptions = {}) => {
           try {
             return await withSpan(
-              'produce',
+              `publish ${topic}`,
               {
-                'messaging.system': 'kafka',
-                'messaging.destination': topic,
-                'messaging.transactional': true,
+                kind: SpanKind.PRODUCER,
+                attributes: {
+                  'messaging.system': 'kafka',
+                  'messaging.destination.name': topic,
+                  'messaging.operation.type': 'publish',
+                  'messaging.operation.name': 'publish',
+                },
               },
               async () => {
                 const [record] = await tx.send({

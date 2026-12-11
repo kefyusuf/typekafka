@@ -1,83 +1,92 @@
-import { SpanStatusCode, context, trace } from '@opentelemetry/api';
-import type {
-  Attributes,
-  Context,
-  Span,
-  SpanContext,
-  TraceFlags,
+import {
+  context,
+  propagation,
+  trace,
+  SpanKind,
+  SpanStatusCode,
+  type Attributes,
+  type Context,
+  type Span,
 } from '@opentelemetry/api';
 
 const tracer = trace.getTracer('@typekafka/broker');
 
-const TRACEPARENT_HEADER = 'traceparent';
+/** Header names carried across the Kafka boundary (W3C propagation). */
+const PROPAGATION_HEADERS = ['traceparent', 'tracestate', 'baggage'] as const;
 
 /**
- * Serialize the active span context into a W3C `traceparent` header so it can
- * travel with a Kafka message and be re-linked on the consuming side.
- * Returns the headers unchanged when there is no active span (e.g. no OTel SDK
- * registered), so producers outside a tracing setup pay nothing.
+ * Serialize the active W3C trace context into headers via the globally
+ * registered `TextMapPropagator` (the NodeSDK default composite:
+ * TraceContext + Baggage), preserving `tracestate`/`baggage` instead of
+ * the previous hand-rolled traceparent-only formatting. Returns the
+ * headers unchanged when no propagator/span is active (e.g. no OTel SDK
+ * registered), so untraced producers pay nothing.
  */
 export function injectTraceContext(
   headers?: Record<string, string | string[]>,
 ): Record<string, string | string[]> | undefined {
-  const span = trace.getActiveSpan();
-  if (!span) return headers;
-  const sc = span.spanContext();
-  if (!sc.traceId || !sc.spanId) return headers;
-  const traceparent = `00-${sc.traceId}-${sc.spanId}-${sc.traceFlags
-    .toString(16)
-    .padStart(2, '0')}`;
-  return { ...(headers ?? {}), [TRACEPARENT_HEADER]: traceparent };
+  const carrier: Record<string, string> = {};
+  propagation.inject(context.active(), carrier);
+  const propagated: Record<string, string> = {};
+  for (const name of PROPAGATION_HEADERS) {
+    const value = carrier[name];
+    if (value) propagated[name] = value;
+  }
+  if (Object.keys(propagated).length === 0) return headers;
+  return { ...(headers ?? {}), ...propagated };
 }
 
 /**
- * Reverse of {@link injectTraceContext}: parse a `traceparent` header into a
- * remote span context and return it wrapped as an OTel `Context` to be used as
- * the parent of the consumer's processing span.
+ * Reverse of {@link injectTraceContext}: extract the W3C context from
+ * message headers via the registered propagator and validate it with
+ * `trace.isSpanContextValid` (rejects zero IDs, malformed/uppercase hex,
+ * and version `ff` per the W3C spec). Returns undefined for absent or
+ * invalid contexts so consumers simply start a fresh trace.
  */
 export function extractParentContext(
-  headers: Record<string, string | string[]> = {},
+  headers?: Record<string, string | string[]>,
 ): Context | undefined {
-  const raw = headers[TRACEPARENT_HEADER];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (!value || typeof value !== 'string') return undefined;
-  const match = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i.exec(
-    value,
-  );
-  if (!match) return undefined;
-  const traceId = match[2];
-  const spanId = match[3];
-  const flags = match[4];
-  if (!traceId || !spanId || !flags) return undefined;
-  const parentSc: SpanContext = {
-    traceId,
-    spanId,
-    traceFlags: Number.parseInt(flags, 16) as TraceFlags,
-    isRemote: true,
-  };
-  return trace.setSpanContext(context.active(), parentSc);
+  if (!headers) return undefined;
+  const carrier: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const v = Array.isArray(value) ? value[0] : value;
+    if (v !== undefined) carrier[name.toLowerCase()] = String(v);
+  }
+  if (!('traceparent' in carrier)) return undefined;
+  const extracted = propagation.extract(context.active(), carrier);
+  const spanContext = trace.getSpanContext(extracted);
+  if (!spanContext || !trace.isSpanContextValid(spanContext)) return undefined;
+  return extracted;
+}
+
+export interface SpanCallOptions {
+  /** Span kind (PRODUCER/CONSUMER per OTel Messaging SemConv). Default INTERNAL. */
+  kind?: SpanKind;
+  /** Attributes set at span creation (visible to head samplers). */
+  attributes?: Attributes;
+  /** Parent context extracted at the Kafka boundary, when present. */
+  parentContext?: Context;
 }
 
 /**
- * Runs `fn` inside a child span of the current active context (or of
- * `parentContext`, when supplied — used to continue a trace that crossed a
- * Kafka boundary). When no OTel SDK is registered the global provider is a
- * no-op, so callers outside of a tracing setup observe zero overhead.
+ * Runs `fn` inside a span created with the given kind/attributes (set at
+ * creation time, visible to head-based samplers). On success the span
+ * status is left UNSET per the OTel API specification (setting OK is
+ * reserved for explicit instrumentation decisions); on failure the
+ * exception is recorded and the status set to ERROR.
  */
 export async function withSpan<T>(
   name: string,
-  attributes: Attributes,
+  options: SpanCallOptions,
   fn: () => Promise<T>,
-  parentContext?: Context,
 ): Promise<T> {
+  const { kind = SpanKind.INTERNAL, attributes, parentContext } = options;
   const run = <R>(cb: () => R): R =>
     parentContext ? context.with(parentContext, cb) : cb();
   return run(() =>
-    tracer.startActiveSpan(name, async (span: Span) => {
-      span.setAttributes(attributes);
+    tracer.startActiveSpan(name, { kind, attributes }, async (span: Span) => {
       try {
         const result = await fn();
-        span.setStatus({ code: SpanStatusCode.OK });
         return result;
       } catch (error) {
         span.recordException(error instanceof Error ? error : new Error(String(error)));

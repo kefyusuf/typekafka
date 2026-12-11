@@ -17,16 +17,22 @@ export type EventHandler<T extends EventPayload = EventPayload> = (
  * In a real system this would call an email / push / SMS provider.
  */
 export const createNotificationHandler = (
-  log: { info(msg: string, fields?: Record<string, unknown>): void },
+  // Pino-style logger contract: (fields, message). The previous
+  // (message, fields) call shape silently dropped every structured field
+  // when handed a real pino logger.
+  log: { info(fields: Record<string, unknown>, msg?: string): void },
 ): EventHandler<OrderCreated> => {
   return async (order) => {
-    log.info('notification: order placed', {
-      eventId: order.eventId,
-      orderId: order.orderId,
-      customerId: order.customerId,
-      itemCount: order.items.length,
-      totalCents: order.totalCents,
-    });
+    log.info(
+      {
+        eventId: order.eventId,
+        orderId: order.orderId,
+        customerId: order.customerId,
+        itemCount: order.items.length,
+        totalCents: order.totalCents,
+      },
+      'notification: order placed',
+    );
 
     // Simulate a transient side-effect failure that the retry pipeline handles.
     if (order.totalCents > OVERSIZED_THRESHOLD_CENTS) {

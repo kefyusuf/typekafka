@@ -57,8 +57,19 @@ describe('createMetrics', () => {
       .filter((le) => le !== undefined && le !== '+Inf')
       .map(Number);
     expect(boundaries.length).toBeGreaterThan(0);
-    expect(Math.max(...boundaries)).toBeLessThanOrEqual(1);
+    // Buckets extend past 1s so slow handlers (retries, provider timeouts)
+    // don't all pile into +Inf.
+    expect(Math.max(...boundaries)).toBe(10);
     expect(boundaries).toContain(0.001);
+    expect(boundaries).toContain(2.5);
+    expect(boundaries).toContain(5);
+  });
+
+  it('collects process default metrics into the registry', async () => {
+    const metrics = createMetrics();
+    const output = await metrics.registry.metrics();
+    expect(output).toContain('process_cpu_user_seconds_total');
+    expect(output).toContain('nodejs_eventloop_lag_seconds');
   });
 });
 

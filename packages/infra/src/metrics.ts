@@ -1,11 +1,11 @@
 import type { RequestHandler } from 'express';
 import { createServer } from 'node:http';
-import { Counter, Histogram, Registry } from 'prom-client';
+import { Counter, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import { validateBasicCredentials } from './http-auth.js';
 import { applySecurityHeaders } from './http-headers.js';
 
 const LABEL_NAMES = ['topic'] as const;
-const HANDLER_DURATION_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1];
+const HANDLER_DURATION_BUCKETS = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
 
 export interface AppMetrics {
   registry: Registry;
@@ -20,6 +20,9 @@ export interface AppMetrics {
 
 export function createMetrics(): AppMetrics {
   const registry = new Registry();
+  // Process/event-loop default metrics (process_*, nodejs_*) so dashboards
+  // can correlate handler latency with GC/event-loop pressure.
+  collectDefaultMetrics({ register: registry });
 
   const counter = (name: string, help: string) =>
     new Counter({ name, help, labelNames: LABEL_NAMES, registers: [registry] });
@@ -116,10 +119,11 @@ export async function startMetricsServer(
       res.statusCode = 200;
       res.setHeader('Content-Type', registry.contentType);
       res.end(body);
-    } catch (error) {
+    } catch {
+      // Sanitized: never leak internal error text on the HTTP surface.
       res.statusCode = 500;
       res.setHeader('Content-Type', 'text/plain');
-      res.end(String(error));
+      res.end('Internal Server Error');
     }
   });
 
@@ -149,10 +153,10 @@ export function metricsMiddleware(registry: Registry): RequestHandler {
       res.statusCode = 200;
       res.setHeader('Content-Type', registry.contentType);
       res.end(body);
-    } catch (error) {
+    } catch {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'text/plain');
-      res.end(String(error));
+      res.end('Internal Server Error');
     }
   };
 }

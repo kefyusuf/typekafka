@@ -10,9 +10,21 @@
   "liveNow": false,
   "panels": [
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
       "id": 1,
       "title": "Rate of messages produced",
       "type": "timeseries",
@@ -24,9 +36,21 @@
       ]
     },
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
       "id": 2,
       "title": "Rate of messages consumed",
       "type": "timeseries",
@@ -38,9 +62,21 @@
       ]
     },
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
       "id": 3,
       "title": "Retries total",
       "type": "timeseries",
@@ -52,9 +88,21 @@
       ]
     },
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 4 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
       "id": 4,
       "title": "DLQ total",
       "type": "timeseries",
@@ -66,23 +114,47 @@
       ]
     },
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 4 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
       "id": 5,
       "title": "Handler duration p95",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(nodejs_kafka_handler_duration_seconds_bucket[1m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(nodejs_kafka_handler_duration_seconds_bucket[1m])) by (le, topic))",
           "legendFormat": "{{topic}}"
         }
       ]
     },
     {
-      "datasource": { "type": "prometheus", "uid": "typekafka-prometheus" },
-      "fieldConfig": { "defaults": { "unit": "ops" } },
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 4 },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
       "id": 6,
       "title": "Outbox published",
       "type": "timeseries",
@@ -92,11 +164,40 @@
           "legendFormat": "{{topic}}"
         }
       ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "typekafka-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "id": 7,
+      "title": "Idempotency skipped",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(nodejs_kafka_idempotency_skipped_total[1m])) by (topic)",
+          "legendFormat": "{{topic}}"
+        }
+      ]
     }
   ],
   "refresh": "",
   "schemaVersion": 39,
-  "tags": ["kafka", "nodejs"],
+  "tags": [
+    "kafka",
+    "nodejs"
+  ],
   "templating": {
     "list": []
   },
