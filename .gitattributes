@@ -2,3 +2,6 @@
 # the shell scripts when the compose services are built/run in Linux containers).
 *.sh text eol=lf
 *.properties text eol=lf
+# The vendored node-pre-gyp ships a bin script with a shebang that runs on
+# Linux (CI/Docker); CRLF would break it. Keep the whole vendor tree LF.
+patches/node-pre-gyp/** text eol=lf

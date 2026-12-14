@@ -102,8 +102,10 @@ integration suite must run, not skip).
 2. **Build & static checks**: `npm ci && npm run build && npm run typecheck && npm run lint` — all clean.
 3. **Unit + coverage**: `npm test` green (record exact count) and
    `npm run test:coverage` passes thresholds.
-4. **Security gate**: `node scripts/audit-gate.mjs` passes (only the
-   documented tar build-time allowlist). Negative control: an introduced
+4. **Security gate**: `node scripts/audit-gate.mjs` passes with zero
+   high/critical findings and no allowlist (tar 8 throughout the tree;
+   node-pre-gyp carries the tar-8 port via `patches/` — see
+   `scripts/audit-gate.mjs`). Negative control: an introduced
    high-severity advisory must fail this gate.
 5. **Real-Kafka integration (required, Docker)**: `REQUIRE_DOCKER=true npm run test:integration`
    — 3/3 PASS, zero skips.

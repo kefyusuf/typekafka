@@ -3,7 +3,9 @@ FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdc
 WORKDIR /app
 
 # Manifests first: the `npm ci` layer (including the native Confluent
-# binding download) is cached until a manifest or the lockfile changes —
+# binding download) is cached until a manifest, the lockfile, or a patch
+# changes — patches/ must be copied before `npm ci`: the root
+# devDependency installs the patched node-pre-gyp from patches/node-pre-gyp
 # not invalidated by every .ts edit.
 COPY package.json package-lock.json ./
 COPY tsconfig.base.json ./
@@ -14,6 +16,7 @@ COPY apps/producer/package.json apps/producer/
 COPY apps/consumer/package.json apps/consumer/
 COPY apps/web/package.json apps/web/
 COPY apps/customer-view/package.json apps/customer-view/
+COPY patches ./patches
 
 RUN npm ci
 
