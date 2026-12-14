@@ -8,13 +8,20 @@
  * `patches/README.md`); the directory is its human-auditable source.
  * Without this check the two can silently drift apart: edits to the
  * source would not reach installs, or the tarball could be replaced
- * without a corresponding source change. Regenerate with:
+ * without a corresponding source change. The lockfile integrity hash
+ * is checked against the tarball too: `npm install` does not rehash a
+ * `file:` tarball whose path is unchanged, and `npm ci` does not
+ * verify it, so a repack without a lock refresh would otherwise pass
+ * silently. Regenerate with:
  *
  *   npm pack ./patches/node-pre-gyp --pack-destination patches
  *
- * then commit the tarball and run `npm install` to refresh the lockfile.
+ * then delete the `node_modules/@mapbox/node-pre-gyp` entry from
+ * `package-lock.json`, run `npm install` to re-resolve it (fresh
+ * integrity hash), and commit tarball + lockfile together.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -69,10 +76,21 @@ try {
     }
   }
 
+  const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+  const lockedIntegrity = lock.packages?.['node_modules/@mapbox/node-pre-gyp']?.integrity;
+  const actualIntegrity = `sha512-${createHash('sha512').update(readFileSync(committed)).digest('base64')}`;
+  if (lockedIntegrity !== actualIntegrity) {
+    failures.push(
+      `package-lock.json: node-pre-gyp integrity ${lockedIntegrity ?? '(missing)'} does not match committed tarball ${actualIntegrity}`,
+    );
+  }
+
   if (failures.length > 0) {
     console.error('vendored node-pre-gyp tarball drift detected:');
     for (const failure of failures) console.error(`  - ${failure}`);
-    console.error('Regenerate: npm pack ./patches/node-pre-gyp --pack-destination patches');
+    console.error(
+      'Regenerate: npm pack ./patches/node-pre-gyp --pack-destination patches, refresh the lock entry (see header), commit both',
+    );
     process.exit(1);
   }
 

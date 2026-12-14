@@ -19,13 +19,19 @@ its integrity hash in the lockfile, and links its `node-pre-gyp` bin
 before any install script runs.
 
 `scripts/check-vendored-node-pre-gyp.mjs` (run in CI) verifies the
-tarball is exactly a fresh pack of the vendored source, so the two
-cannot drift apart. After editing anything under `node-pre-gyp/`:
+tarball is exactly a fresh pack of the vendored source and that the
+lockfile integrity hash matches the tarball, so the three cannot
+drift apart. After editing anything under `node-pre-gyp/`:
 
 ```sh
 npm pack ./patches/node-pre-gyp --pack-destination patches
-npm install   # refresh the lockfile integrity hash
+# delete the node_modules/@mapbox/node-pre-gyp entry from package-lock.json
+npm install   # re-resolve just that entry: fresh integrity hash
 ```
+
+(`npm install` alone does not rehash a `file:` tarball whose path is
+unchanged, and `npm ci` does not verify the hash — both verified
+empirically; the CI check is what catches a stale lock.)
 
 ## Why
 
@@ -38,9 +44,10 @@ the time of writing), so staying on tar 7 is not an option we accept.
 
 ## Deviations from the published 2.0.3
 
-Exactly the upstream tar-8 port — mapbox/node-pre-gyp#1032 ("Support
-tar 8", merged 2026-12-08, fixes #1031/#1033), which upstream has not
-yet published to npm:
+The upstream tar-8 port — mapbox/node-pre-gyp#1032 ("Support tar 8",
+merged 2026-12-08, fixes #1031/#1033), which upstream has not yet
+published to npm — plus two one-line CodeQL fixes in the vendored code
+(last two bullets):
 
 - `lib/install.js`: pass the download/local stream as `input` to
   `tar.extract()` and settle on its promise (creating the target
@@ -50,6 +57,15 @@ yet published to npm:
   stream ends.
 - `lib/package.js`: `tar.create()` promise instead of a callback.
 - `lib/testpackage.js`: `onentry` → `onEntry`.
+- `lib/install.js` (`place_binary`): `uri.replace(...)` →
+  `uri.replaceAll(...)` — with a string pattern, `replace` only
+  encodes the first `+` in the download URI (CodeQL alert on the
+  vendored code; every occurrence needs encoding).
+- `lib/testbinary.js`: the `--eval` path escape `'\''` → `"\\'"` —
+  upstream's replacement value is a bare `'`, so the escape was a
+  no-op (CodeQL alert) and a module path containing `'` produced
+  invalid eval code; the fix makes the escape real. Paths without
+  quotes (every realistic consumer) are unaffected either way.
 - `package.json`: `version` 2.0.3 → 2.0.4 (local patched release;
   still satisfies kafka-javascript's `^2.0.3`), `tar` `^7.4.0` →
   `^8.0.2`, `engines.node` `>=18` → `>=22` (tar 8's floor),
