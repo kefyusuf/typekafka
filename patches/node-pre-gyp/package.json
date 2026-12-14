@@ -1,0 +1,34 @@
+{
+  "name": "@mapbox/node-pre-gyp",
+  "description": "Node.js native addon binary install tool",
+  "version": "2.0.4",
+  "keywords": [
+    "native",
+    "addon",
+    "module",
+    "c",
+    "c++",
+    "bindings",
+    "binary"
+  ],
+  "license": "BSD-3-Clause",
+  "author": "Dane Springmeyer <dane@mapbox.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mapbox/node-pre-gyp.git"
+  },
+  "bin": "./bin/node-pre-gyp",
+  "main": "./lib/node-pre-gyp.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "consola": "^3.2.3",
+    "detect-libc": "^2.0.0",
+    "https-proxy-agent": "^7.0.5",
+    "node-fetch": "^2.6.7",
+    "nopt": "^8.0.0",
+    "semver": "^7.5.3",
+    "tar": "^8.0.2"
+  }
+}

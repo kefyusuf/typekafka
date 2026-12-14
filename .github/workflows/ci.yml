@@ -41,6 +41,9 @@ jobs:
       - name: Verify allowScripts sync with lockfile
         run: node scripts/check-allow-scripts.mjs
 
+      - name: Verify vendored node-pre-gyp tarball matches its source
+        run: node scripts/check-vendored-node-pre-gyp.mjs
+
       - name: Security audit gate (fail on non-allowlisted high/critical)
         run: node scripts/audit-gate.mjs
 

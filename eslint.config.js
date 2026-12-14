@@ -4,7 +4,8 @@ import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**', 'eslint.config.js'],
+    // patches/ is vendored third-party code (see patches/README.md); never lint it as ours.
+    ignores: ['**/dist/**', '**/node_modules/**', '**/coverage/**', 'eslint.config.js', 'patches/**'],
   },
   eslint.configs.recommended,
   // Type-aware rules (no-floating-promises, no-misused-promises, unsafe-*,
