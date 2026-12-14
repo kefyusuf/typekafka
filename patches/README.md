@@ -61,11 +61,13 @@ published to npm — plus two one-line CodeQL fixes in the vendored code
   `uri.replaceAll(...)` — with a string pattern, `replace` only
   encodes the first `+` in the download URI (CodeQL alert on the
   vendored code; every occurrence needs encoding).
-- `lib/testbinary.js`: the `--eval` path escape `'\''` → `"\\'"` —
-  upstream's replacement value is a bare `'`, so the escape was a
-  no-op (CodeQL alert) and a module path containing `'` produced
-  invalid eval code; the fix makes the escape real. Paths without
-  quotes (every realistic consumer) are unaffected either way.
+- `lib/testbinary.js`: the `--eval` snippet now embeds the module
+  path via `JSON.stringify(...)` instead of upstream's
+  `replace(/'/g, '\'')` — upstream's replacement value is a bare `'`,
+  so its escape was a no-op (CodeQL alert) and a module path
+  containing `'` or `\` produced invalid eval code. JSON quoting
+  escapes both correctly; paths without either (every realistic
+  consumer) are unaffected.
 - `package.json`: `version` 2.0.3 → 2.0.4 (local patched release;
   still satisfies kafka-javascript's `^2.0.3`), `tar` `^7.4.0` →
   `^8.0.2`, `engines.node` `>=18` → `>=22` (tar 8's floor),
