@@ -15,11 +15,11 @@ This document separates five claims that are often conflated:
 
 | Item | Value |
 |---|---|
-| Matrix revision | `main` @ `9470b1e` (2026-12-11, incl. #63 + CodeQL fix + Dependabot bumps) |
-| Evidence date | 2026-12-11 |
+| Matrix revision | `main` @ `a1a4ce5` (2027-01-02, CI run `53220830179`) |
+| Evidence date | 2027-01-02 |
 | Unit suite at this revision | 303 tests / 38 files, plus coverage gate (88% statements) |
 | Integration suite at this revision | 3 Docker-gated tests vs compose-parity `apache/kafka:3.7.0` |
-| Security alerts at this revision | Dependabot 0 open · CodeQL 0 open · Secret scanning 0 open (`npm audit`: 0 critical, high only via the documented tar allowlist) |
+| Security alerts at this revision | Dependabot 0 open · CodeQL 0 open · Secret scanning 0 open (`npm audit`: 0 critical, 0 high, no allowlist — tar 8 throughout via vendored `node-pre-gyp`) |
 | Scope status | **Reference implementation only** (see ADR-0005). No external production consumer exists; no production qualification is claimed or implied. |
 
 Historical results (earlier counts in ADRs/README history) are preserved as
