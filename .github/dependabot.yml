@@ -15,6 +15,14 @@ updates:
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
+      # OpenTelemetry packages share peer/transitive @opentelemetry/core ranges;
+      # splitting them into separate PRs caused lockfile conflicts (#107-#109).
+      opentelemetry:
+        patterns:
+          - "@opentelemetry/*"
+      confluent:
+        patterns:
+          - "@confluentinc/*"
     open-pull-requests-limit: 5
     ignore:
       # typescript-eslint peers cap TypeScript below 7; revisit when it supports TS 7.
@@ -36,6 +44,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # Keep Actions bumps in one PR so lockstep actions like
+      # github/codeql-action/{init,analyze} never split and fail CI (#101/#104).
+      github-actions:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 3
 
   - package-ecosystem: docker
     directories:
@@ -45,6 +60,12 @@ updates:
       - /apps/customer-view
     schedule:
       interval: weekly
+    groups:
+      # All four app Dockerfiles track the same pinned node:22-alpine digest (#102/#103/#105/#106).
+      app-base-images:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 3
     ignore:
       # confluent-kafka-javascript ships prebuilt binaries only up to the
       # Node 24 ABI; Node 26+ images fail npm ci. Revisit when it catches up.
