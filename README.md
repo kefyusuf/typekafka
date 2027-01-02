@@ -207,7 +207,7 @@ Node ≥ 22.13 (Docker / CI images resolve to the latest 22.x).
 
 Requirements: **Docker** (standard usage) or **Node.js 22+** (no-Docker path).
 
-> **Node versions** — developed and CI-tested on **Node 22** (LTS). The native Confluent binding (`@confluentinc/kafka-javascript` 1.11.0) ships prebuilt binaries up to the **Node 24** ABI (`node-v137`). **Node 26 is currently blocked**: no `node-v147` prebuilt exists, and the Alpine images have no toolchain to compile `librdkafka` from source, so `npm ci` fails there. Dependabot ignores `node` major bumps until upstream catches up (see `.github/dependabot.yml`); revisit when Confluent publishes newer ABI binaries. If you switch Node major versions within the supported range after `npm install`, rebuild the native binding with `npm rebuild @confluentinc/kafka-javascript` (or reinstall) so `NODE_MODULE_VERSION` matches.
+> **Node versions** — developed and CI-tested on **Node 22** (LTS). The native Confluent binding (`@confluentinc/kafka-javascript` 1.11.1) ships prebuilt binaries up to the **Node 24** ABI (`node-v137`). **Node 26 is currently blocked**: no `node-v147` prebuilt exists, and the Alpine images have no toolchain to compile `librdkafka` from source, so `npm ci` fails there. Dependabot ignores `node` major bumps until upstream catches up (see `.github/dependabot.yml`); revisit when Confluent publishes newer ABI binaries. If you switch Node major versions within the supported range after `npm install`, rebuild the native binding with `npm rebuild @confluentinc/kafka-javascript` (or reinstall) so `NODE_MODULE_VERSION` matches.
 
 ### Standard usage — Docker stack
 
@@ -523,6 +523,8 @@ packages/
   infra/             config, logging, retry, DLQ, outbox, publisher, shutdown
 examples/
   hello-roundtrip/   standalone consumer of the packed tarballs (not a workspace member)
+patches/             vendored @mapbox/node-pre-gyp tar-8 port + tarball (see patches/README.md)
+scripts/             CI supply-chain & audit gates, package packer, security profile verifier
 docker-compose.yml   Kafka (KRaft) + Kafka UI + app services
 .env.example         Documented environment template
 ```
@@ -593,7 +595,7 @@ Vitest. The default `npm test` runs **303 unit tests with no Docker** — they u
 | Customer view (read model + HTTP + pagination) | `apps/customer-view/test/customer-view.test.ts` | 12 |
 | Customer changelog handler (validation, replay) | `apps/customer-view/test/change-handler.test.ts` | 8 |
 
-CI (`.github/workflows/ci.yml`) runs `npm ci` → `build` → `typecheck` → `lint` → `test` on Node 22 (plus Docker-gated integration tests and compose-profile validation). A separate `examples` job packs the packages, installs them into `examples/hello-roundtrip` from the tarballs, and builds, tests (2 tests) and runs the example — the only place the published-package layout is verified.
+CI (`.github/workflows/ci.yml`) runs `npm ci` → `check-allow-scripts` → `check-vendored-node-pre-gyp` → `audit-gate` (zero high/critical vulnerabilities, no allowlist) → `build` → `typecheck` → `lint` → `test` → `test:coverage` on Node 22, plus Docker-gated integration tests, all 4 app Docker image builds, and compose-profile validation. A separate `examples` job packs the packages, installs them into `examples/hello-roundtrip` from the tarballs, and builds, tests (2 tests) and runs the example — the only place the published-package layout is verified.
 
 ---
 
